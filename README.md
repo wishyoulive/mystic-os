@@ -8,7 +8,9 @@ browser, own package manager, own app sandbox — running on a Linux kernel.
 runs on a framebuffer, no GPU, no X11, no Wayland.
 
 [![Release](https://img.shields.io/github/v/release/wishyoulive/mystic-os?label=release&color=6f7bff)](https://github.com/wishyoulive/mystic-os/releases)
-[![Lines](https://img.shields.io/badge/own%20code-120k%20lines-8a6cff)](#size-and-scope)
+[![CI](https://github.com/wishyoulive/mystic-os/actions/workflows/ci.yml/badge.svg)](https://github.com/wishyoulive/mystic-os/actions/workflows/ci.yml)
+[![Lines](https://img.shields.io/badge/own%20code-149k%20lines-8a6cff)](#size-and-scope)
+[![Licence](https://img.shields.io/badge/licence-MIT-4fd1c5)](LICENSE)
 [![Boot](https://img.shields.io/badge/boot-0.9%20s-4fd1c5)](#what-it-does)
 [![Image](https://img.shields.io/badge/image-26%20MB-e879c8)](#what-it-does)
 
@@ -16,6 +18,19 @@ runs on a framebuffer, no GPU, no X11, no Wayland.
 
 *The Eclipse theme on the black hole wallpaper. The eye in the top-left corner
 opens the launcher — it is more alive than it looks.*
+
+```bash
+./image.sh          # builds the image, boots the desktop in QEMU (password: mystic)
+./image.sh --hw     # the hardware kernel: USB, webcam, sound, Wi-Fi modules
+./tools/mkapp.sh demo "one line about it"   # build a third-party app bundle
+```
+
+Needs QEMU and `zig`; the builder fetches the kernel and base rootfs itself.
+Host tests (no VM): `cc -Isrc -o /tmp/t tools/tests/yuv.c && /tmp/t`.
+
+More screenshots in [docs/screenshots](docs/screenshots), the engineering record
+in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the known-issues audit in
+[docs/AUDIT.md](docs/AUDIT.md), provenance in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ---
 
@@ -105,11 +120,12 @@ ourselves (still Linux). Only the last of those is a kernel change.
 
 | | |
 |---|---|
-| Own code | ~120,000 lines (78k excluding the vendored TLS and TrueType libraries) |
-| Bootable image | 26 MB ISO · 15.9 MB rootfs · 13 MB kernel |
-| Idle RAM | ~70 MB, ~190 MB with a browser and ten windows |
-| Boot to desktop | 0.9 s in a VM |
-| Kernel modules in the image | 222 (virt); the `--hw` variant carries 1,909 |
+| Own code | **149,010 lines** of C (83 files under `src/`) |
+| Bootable image | 27.6 MB ISO · 16.6 MB initramfs · 12.6 MB kernel |
+| Idle RAM | ~70 MB at the desktop; ~290 MB with a browser open |
+| Boot to desktop | under a second in a VM |
+| Kernel modules in the image | 227 (virt); the `--hw` variant carries many more |
+| Host tests in CI | 4 harnesses, 229 checks (geometry, YUV, document editing, RFC 3986) |
 | Packages | installable at runtime, never in the image |
 
 ### Security model, stated plainly
