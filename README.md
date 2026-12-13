@@ -82,9 +82,24 @@ tools/                  kernel fetch, image builder, package repo, ISO
 docs/                   architecture, security, hardware, context dump
 ```
 
-**The bargain:** a Linux kernel does hardware, scheduling and filesystems;
-everything a user *sees and touches* is ours. Same trade Android and ChromeOS
-made, at 1/1000th the size.
+**The bargain, with the provenance stated plainly.** Mystic is a Linux
+distribution in the same sense Android is one: we did not write a kernel, and the
+runtime substrate under our userspace is **Alpine Linux's**:
+
+| layer | whose | shipped size |
+|---|---|---|
+| kernel (`linux-virt 6.18.63`) and its modules | Alpine's build | 12.6 MB bzImage + 33 MB modules |
+| base rootfs: `/bin/busybox`, `/bin/sh`, 143 core tools, `/lib/ld-musl` | Alpine's `minirootfs` v3.24 | 3.7 MB, 516 entries |
+| package *sources* (VLC and Chromium closures, firmware) | Alpine's APKINDEX | never in the image; installed on demand |
+| init (`stage/init`), window server, compositor, shell, 11 apps, browser, terminal, sandbox, package manager | **ours** | ~7 MB, 149,000 lines of C |
+
+So: nothing a user sees is Alpine — there is no apk, no OpenRC, no Alpine shell
+or desktop in the running system — but the kernel, libc and busybox are Alpine's,
+and this README used to say "a Linux kernel does hardware" without naming whose
+build of it. That was too generous to us. If the goal is to stop depending on
+Alpine entirely, the order is: our own core userland to replace busybox, then our
+own rootfs assembled from musl + our tools, then a kernel we configure and build
+ourselves (still Linux). Only the last of those is a kernel change.
 
 ### Size and scope
 
