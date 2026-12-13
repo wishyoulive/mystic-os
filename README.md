@@ -131,8 +131,9 @@ there is no multi-user support. See [docs/SECURITY.md](docs/SECURITY.md).
 
 Being explicit is cheaper than being trusted less:
 
-- **Video playback** — the `vlc` package builds (libVLC + 55 plugins, 39.2 MB)
-  and the player links, but no frame has been decoded in the VM yet.
+- **Video playback** — works, and is measured: a local 1080p60 H.264 file plays
+  at 60.0 fps and a 4K file at its own 23.976 fps (docs/VLC.md has the boot
+  transcript). 4K60 is not reached: the converter is CPU-bound.
 - **TLS 1.3** — sites that require it fail with alert 70; our TLS is 1.2.
 - **Full HTML/CSS/JS** — our renderer is a real CSS box engine, not a browser
   engine. Tables and form controls are still missing; a real engine belongs in

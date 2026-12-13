@@ -552,6 +552,14 @@ crypt_mount() {
             3)  echo "disk: encrypted, but the key did not unlock it - $CRYPT_DEV is left untouched"
                 CRYPT_STATUS="locked (key does not match)" ;;
             4)  echo "disk: dm-crypt could not create the mapping - $CRYPT_DEV is left untouched"
+                # ENOENT from DM_TABLE_LOAD is the kernel refusing the cipher,
+                # not a file: Alpine's virt/lts 6.18.63 builds carry no XTS, CBC
+                # or ESSIV template, so aes-xts-plain64 cannot be instantiated.
+                # Say that instead of leaving the reader to guess.
+                if grep -q "ould not be found\|No such file" "$CRYPT_LOG" 2>/dev/null; then
+                    echo "disk: the kernel has no XTS/CBC block-cipher template, so aes-xts-plain64 cannot be set up."
+                    echo "disk: encryption needs a kernel built with CONFIG_CRYPTO_XTS (the shipped Alpine kernels have none)."
+                fi
                 CRYPT_STATUS="locked (dm-crypt error)" ;;
             *)  echo "disk: mystic-dmcrypt could not open $CRYPT_DEV - it is left untouched"
                 CRYPT_STATUS="locked (helper error)" ;;

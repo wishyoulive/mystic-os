@@ -152,13 +152,17 @@ packages account for the rest of it. Two of them deserve a sentence:
 The package itself [pkg], read back from the file on 2026-11-25 (§11.5):
 
 ```
-build/repo/engine.tar.gz      263,287,764 bytes (263.29 MB)
-  members                     1,595 (1,275 files, 320 symlinks)
-  file bytes                  696,708,670 (696.71 MB)
-  sha256                      a45afbfc450096702f9c698e29233a77b08d23d1e512d5d28f61e5dd8da9f618
-build/repo/index.tsv row      engine  156.0.8078.79-r0  263287764  a45afbfc…
-                              engine.tar.gz  Chromium 156 engine with the DevTools viewer
+build/repo/engine.tar.gz      263,509,130 bytes (263.51 MB)
+  sha256                      9d30953622cd10cf39baf9a26b494cc409500ba902592cbdac0469a69d3e7337
+build/repo/index.tsv row      engine  156.0.8078.79  263509130  9d309536…
+                              engine.tar.gz  Full Chromium engine: JavaScript, video, modern sites
 build/repo/index.tsv.sig      Ed25519 over the exact index bytes, verifies
+
+These numbers are the ones `build/repo/index.tsv` carries today; the tarball is a
+build artifact, so if you rebuild it, read the row rather than trusting this
+block. (An earlier revision of this document quoted
+`a45afbfc…`/263,287,764 from a package that has since been rebuilt - the drift is
+exactly why the index is the authority.)
 ```
 
 The sha256 above is the index row's, byte for byte, and the signature over the
@@ -847,7 +851,7 @@ $ python - <<'PY'   # tarfile + sha256 over build/repo/engine.tar.gz
 members: 1,595
 kinds: {'file': 1,275, 'sym': 320}
 file bytes: 696,708,670
-sha256: a45afbfc450096702f9c698e29233a77b08d23d1e512d5d28f61e5dd8da9f618
+sha256: 9d30953622cd10cf39baf9a26b494cc409500ba902592cbdac0469a69d3e7337
 PT_INTERP of usr/lib/chromium/chromium-headless-shell: /app/ld-musl-x86_64.so.1
 engine size: 202,432,312   mode 0755
 bin size: 241,744          ELF
@@ -861,7 +865,7 @@ and the index row and its signature:
 
 ```
 $ cat build/repo/index.tsv            # the engine row, wrapped here
-engine  156.0.8078.79-r0  263287764  a45afbfc…  engine.tar.gz
+engine  156.0.8078.79     263509130  9d309536…  engine.tar.gz
         Chromium 156 engine with the DevTools viewer: renders pages in a window
         692060160
 $ python tools/sign-index.py verify --in build/repo/index.tsv \

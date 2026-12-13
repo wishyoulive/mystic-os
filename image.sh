@@ -6,7 +6,7 @@
 #  ./image.sh --hw         the same, on the hardware kernel  (linux-lts)
 #  ./image.sh probe        print machine facts, then power off
 #  ./image.sh shot 10      boot headless, screenshot after 10s
-#  ./image.sh themes       screenshot all three themes in one boot
+#  ./image.sh themes       screenshot three themes in one boot (Ctrl+Alt+2/3)
 #
 #  --hw (or MYSTIC_KERNEL=lts) swaps linux-virt for linux-lts so that
 #  drivers/media (uvcvideo), sound/usb (snd-usb-audio), USB and Wi-Fi
@@ -182,9 +182,9 @@ case "${1:-run}" in
         rm -f "$BUILD"/theme*.ppm
         { sleep 11
           echo "screendump $(pwd -W 2>/dev/null || pwd)/$BUILD/theme1.ppm"; sleep 2
-          echo "sendkey 2"; sleep 3
+          echo "sendkey ctrl-alt-2"; sleep 3
           echo "screendump $(pwd -W 2>/dev/null || pwd)/$BUILD/theme2.ppm"; sleep 2
-          echo "sendkey 3"; sleep 3
+          echo "sendkey ctrl-alt-3"; sleep 3
           echo "screendump $(pwd -W 2>/dev/null || pwd)/$BUILD/theme3.ppm"; sleep 1
           echo quit
         } | timeout 90 "$QEMU" "${BOOT[@]}" -append "console=ttyS0 rdinit=/init loglevel=3 quiet" \

@@ -18,7 +18,7 @@ directory, and see it in Settings without recompiling anything.
 
 The desktop loads the directory once at boot, in **filename order**
 (`theme_load_all` sorts with `strcmp`), so the leading number in `1-obsidian.theme`
-is what puts it first. `Ctrl+1` … `Ctrl+9` (defined in `src/shortcuts.c`)
+is what puts it first. `Ctrl+Alt+1` … `Ctrl+Alt+9` (defined in `src/shortcuts.c`)
 select the 1st … 9th theme in that order. Settings writes the chosen theme's `name` to
 `/etc/mystic/current-theme`, which the desktop re-reads once a second; the match
 is on the **`name =` field inside the file, not the filename**.
@@ -351,7 +351,7 @@ drift.
    `/etc/mystic/themes` in the image; `tools/mkimage.py` overlays all of `stage/`,
    so there is no build list to add it to), rebuild the image, boot, and look at
    stderr: a clean theme prints nothing.
-6. Switch to it with Settings → Theme, or `Ctrl+1` … `Ctrl+9` for the 1st … 9th
+6. Switch to it with Settings → Theme, or `Ctrl+Alt+1` … `Ctrl+Alt+9` for the 1st … 9th
    file in list order.
 
 ## When a theme is wrong
@@ -395,5 +395,5 @@ is fixed: `src/main.c` declares `static Theme themes[16]`, calls
 `#define MAX_THEMES 16` so Settings never offers a row the desktop cannot apply.
 Twelve themes are shipped, so there are four spare slots; a thirteenth file would
 still be loaded, and a seventeenth would produce the warning above naming it.
-`Ctrl+1` … `Ctrl+9` addresses the first nine in filename order; Settings
+`Ctrl+Alt+1` … `Ctrl+Alt+9` addresses the first nine in filename order; Settings
 scrolls to the rest.

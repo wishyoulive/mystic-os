@@ -54,7 +54,7 @@ That is `./image.sh run` (the `case` defaults to `run`). It does, in order:
    -drive file=build/disk.img,format=raw,if=virtio`, plus `-accel whpx` when the
    host advertises it.
 
-Close the QEMU window to stop it. Inside the desktop: `1` `2` `3` switch theme,
+Close the QEMU window to stop it. Inside the desktop: `Ctrl+Alt+1` … `Ctrl+Alt+9` switch theme,
 `F1`…`F5` open Terminal/Files/Settings/Monitor/Notes, Super (or the eye in the
 top-left) opens the launcher, `Ctrl+Alt+L` locks the screen.
 
@@ -267,8 +267,14 @@ when it says no:
    ```bash
    "$ZIG" cc -target x86_64-linux-musl -Os -static -Isrc -Isrc/client \
        -o build/app-demo src/client/apps/demo.c \
-          src/client/mystic_client.c src/gfx.c src/font.c -lm
+          src/client/mystic_client.c src/gfx.c src/font.c src/ui.c \
+          src/filetypes.c src/audio.c src/img.c -lm
    ```
+
+   All seven support files are linked, because `mystic_client.c` calls into
+   `ui.c`, `filetypes.c`, `audio.c` and `img.c`; leaving any of them out fails at
+   link time with undefined symbols (`ui_scale_get`, `audio_rate`,
+   `audio_channels`, `audio_device`).
 
    `gfx.c` and `font.c` are compiled **into your binary**; there is no shared
    drawing library in the image. The result is a static ELF of roughly 120 KB —
@@ -424,7 +430,7 @@ numbers comes from the guest's own `/proc` and `/sys`, which is the point.
 `build/shot.png`. The captures in `docs/screenshots/` are real captures from the
 running OS, and this is the same headless-screendump route; it is the only
 objective evidence that your window drew what you think it drew.
-`./image.sh themes` does the same three times while pressing `2` and `3`.
+`./image.sh themes` does the same while sending `Ctrl+Alt+2` and `Ctrl+Alt+3`.
 
 ---
 

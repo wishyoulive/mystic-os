@@ -537,7 +537,7 @@ static WmClient clients[WM_MAX_CLIENTS];
 static WmApp   bundles[WM_MAX_APPS];
 ```
 
-`MAX_WINDOWS` is 10, `WM_MAX_CLIENTS` 8 and `WM_MAX_APPS` 32; the last two come
+`MAX_WINDOWS` is `WM_MAX_CLIENTS` (16) and `WM_MAX_APPS` is 32; the caps come
 from `src/ipc.h`. The launcher (`launcher_open`, `launcher_sel`), the pointer's
 previous position (`mouse_prev`) and the wallpaper state (`wall_index`, `wall_t0`,
 `wall_last`) are further file statics.

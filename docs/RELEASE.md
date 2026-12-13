@@ -205,7 +205,7 @@ and without `-cpu qemu64`: same OS, slower emulation.
 |---|---|
 | `Super` or the eye in the top bar | open/close the launcher |
 | `F1` … `F5` | terminal, files, settings, monitor, notes (`src/main.c:1526`) |
-| `Ctrl+1` … `Ctrl+6` | switch theme (`src/main.c:1429`); the themes are `stage/etc/mystic/themes/` |
+| `Ctrl+Alt+1` … `Ctrl+Alt+9` | switch theme (`src/shortcuts.c`); twelve themes live in `stage/etc/mystic/themes/` |
 | `Ctrl+Alt+L` | lock the screen; the v1 password is `mystic` (`stage/etc/mystic/passwd`) |
 | `Ctrl+Alt+G` | QEMU's shortcut: give the mouse back to the host |
 | close the window, or `Ctrl+C` in headless mode | stop QEMU |
@@ -355,22 +355,24 @@ listed here is visible in the source tree:
 
 **Does not work yet — honestly**
 
-- **No disk encryption.** `stage/init` mounts `/dev/vda` with `mount -t ext4`
-  directly (`stage/init:84`); there is no LUKS or `cryptsetup` in `stage/`.
-  Anyone holding the zip or `mystic-disk.img` can read its contents. Do not put
-  secrets on it.
+- **Disk encryption cannot be enabled on the shipped kernel.** The helper
+  (`stage/sbin/mystic-dmcrypt`), the key file and the `MYSTICC1` header all exist,
+  `stage/init` sets up dm-crypt on a blank disk, and dm_mod/dm_crypt now load.
+  The mapping still fails with `Error allocating crypto tfm (-ENOENT)`: Alpine's
+  `linux-virt` and `linux-lts` 6.18.63 builds carry **no XTS, CBC or ESSIV**
+  block-cipher templates, so `aes-xts-plain64` cannot be instantiated. Init then
+  leaves the disk untouched (status `locked (dm-crypt error)`) rather than
+  silently creating a plaintext volume. Making it work needs a kernel built with
+  those templates - a real piece of work, not a flag.
 - **No Wine.** There is no Wine binary, module or source in the tree (a search
   for `wine` under `src/` and `stage/` finds nothing). Windows programs do not
   run. Apps are Linux ELF binaries built static against musl.
-- **No DRM video, and no video at all.** There is no media player, no codec
-  stack and no content-protection module (Widevine or otherwise). The kernel's
-  Direct Rendering Manager (`drm.ko` and friends) is present, but those are
-  display drivers for the framebuffer, not video decoding or DRM playback.
-  `src/fb.c` and `src/gfx.c` are how pixels are produced; the browser renders
-  text, never video or images (its own header, `src/client/apps/web.c:28`,
-  says "no CSS and no images").
-- **The browser is plain HTTP only**: no HTTPS, no JavaScript, no CSS, no
-  images, no video. It reflows HTML to text and numbers links.
+- **No DRM-protected video.** The player decodes H.264/HEVC/VP9/AV1 through
+  libVLC, but there is no Widevine CDM and none can be shipped (proprietary), so
+  Netflix/Spotify/Prime refuse. The OS browser plays no video in-page.
+- **The browser has no JavaScript engine.** HTTPS (TLS 1.2 with chain checks),
+  CSS layout and images are implemented; heavy JS sites do not work in it, and it
+  renders no video. That is the honest boundary of `src/client/apps/web.c`.
 - **Packages are signed, and the key ships with the image.** The repository
   index is Ed25519-signed and checked against `/etc/mystic/repo.pub` before a
   single row is read; every tarball is then checked against the sha256 in that
