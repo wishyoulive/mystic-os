@@ -247,7 +247,7 @@ can prove it (see §7).
 
 Two manifest keys widen the jail. Both are read by `sbx_manifest_line()`
 (`src/wmsrv.c:637` and `:638`), and **neither is used by a shipped bundle**: of
-the twelve manifests under `stage/usr/share/mystic/apps/`, not one contains
+the eleven manifests under `stage/usr/share/mystic/apps/`, not one contains
 `chroot = no` or `host = yes`. What they would do:
 
 * `chroot = no` — the plan keeps the mount, IPC, UTS, net and pid namespaces,

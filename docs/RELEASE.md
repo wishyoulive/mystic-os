@@ -332,7 +332,7 @@ listed here is visible in the source tree:
   session inside another distro; `stage/` is laid over a minimal Alpine base
   for kernel modules and busybox only.
 - **Our compositor and window manager** (`src/main.c`, `src/gfx.c`,
-  `src/font.c`): six themes (`stage/etc/mystic/themes/`), four wallpapers
+  `src/font.c`): twelve themes (`stage/etc/mystic/themes/`), eight wallpapers
   (`src/wallpaper.c:36`), dock, launcher, lock screen, 1280x800 framebuffer.
   No X11, no Wayland, no GPU driver: pixels go to `/dev/fb0` (`src/fb.c`).
 - **Our terminal** (`src/term.c`, a real pty and VT100 subset) and the
@@ -341,7 +341,7 @@ listed here is visible in the source tree:
   DNS/TCP/HTTP code and HTML-to-text layout. Plain HTTP only; the code
   rejects `https://` with an explicit message (`src/client/apps/web.c:472`).
 - **Sandboxed external apps** (`src/wmsrv.c`): each app is a separate process,
-  uid 1000, in private mount/IPC/UTS/network namespaces inside a chroot
+  a per-bundle uid (2000 + slot), in private mount/IPC/UTS/network namespaces inside a chroot
   (`src/wmsrv.c:406`, `:482`, `:485`). Inherited descriptors are closed. An app
   whose manifest says `network = host` keeps the real network namespace; the
   browser does, the games do not.

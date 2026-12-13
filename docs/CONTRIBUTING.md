@@ -349,8 +349,8 @@ confused with the built-in Files tile.
 Clicking the tile forks and execs `/usr/share/mystic/apps/demo/bin`
 (`wms_launch`, `src/wmsrv.c:271`) with two variables set for the child:
 `MYSTIC_SOCKET=/run/mystic/wm.sock` and `MYSTIC_APP_ID=demo`. Up to 32 bundles
-are listed (`WM_MAX_APPS`), and 8 clients may be connected at once (`WM_MAX_CLIENTS`).
-The ninth connection is accepted and closed immediately with no reply
+are listed (`WM_MAX_APPS`), and 16 clients may be connected at once (`WM_MAX_CLIENTS`), and the window cap
+(`MAX_WINDOWS`) is the same number so a served client always gets a window
 (`src/wmsrv.c:183`), so `mc_open` fails and no window appears.
 
 The bundle list is scanned once, at desktop start (`wms_scan_apps()` in
@@ -445,7 +445,7 @@ tools/
 
 stage/                          the only files that are "us" in the rootfs
   init                          PID 1: mounts, modprobe, disk, exec the desktop
-  etc/mystic/themes/*.theme     three themes, parsed by src/theme.c
+  etc/mystic/themes/*.theme     twelve themes, parsed by src/theme.c
   etc/mystic/passwd             lock-screen hash
   usr/share/mystic/apps/<id>/   installed bundles: manifest + bin
   usr/bin/mystic-desktop        the compiled desktop - a build output, ignored by git

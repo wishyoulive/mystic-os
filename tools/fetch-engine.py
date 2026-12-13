@@ -1031,11 +1031,9 @@ def main():
     if not (args.candidates or args.dry_run or args.list or args.no_pack):
         raise SystemExit(
             "error: tools/fetch-engine.py no longer packs the bundle - it would "
-            "ship the static viewer without libjpeg-turbo.
-"
+            "ship the static viewer without libjpeg-turbo.\n"
             "       use: python tools/fetch-chromium.py --branch v3.24 --id "
-            "chromium
-"
+            "chromium\n"
             "            python tools/pack-engine.py")
 
     roots = args.root or [DEFAULT_ROOT]

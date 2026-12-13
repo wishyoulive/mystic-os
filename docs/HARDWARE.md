@@ -131,7 +131,7 @@ firmware package from the table, which is a deliberate omission, not a bug.
    driver registered, and every `/dev/snd/pcmC*D*c` capture node;
 3. it `chmod 0666`s the camera nodes and the raw `/dev/bus/usb/*/*` devices for
    the same reason the playback PCM nodes are chmodded: devtmpfs leaves them
-   `0600 root:root`, there is no udev here, and the app jail runs as uid 1000;
+   `0600 root:root`, there is no udev here, and the app jail runs as uid 2000 + slot (one uid per bundle);
    capture PCM nodes are **reported, not opened** — opening a microphone to
    every jailed app is a privacy decision, not a build flag, and playback is
    the only class that is opened automatically today;
@@ -184,7 +184,7 @@ half: `/dev/snd/pcmC*D*c` with `SNDRV_PCM_IOCTL_HW_PARAMS` for
 `SNDRV_PCM_ACCESS_RW_INTERLEAVED`, then `SNDRV_PCM_IOCTL_READI_FRAMES` in a
 loop — and, before that, a decision about the node mode: capture nodes are
 left root-only on purpose (see above), so the recorder is the job that has to
-open them for uid 1000 the way playback is opened.
+open them for the bundle's uid the way playback is opened.
 
 ## Limits, stated plainly
 

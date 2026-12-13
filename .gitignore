@@ -30,3 +30,7 @@ stage/usr/lib/
 # to be packed into an image. tools/mkimage.py warns when it packs run/, and
 # tools/release.sh + tools/mkiso.py refuse an initramfs that carries it.
 /run/mystic/input-script
+
+# python bytecode from the tools and their tests
+__pycache__/
+*.pyc

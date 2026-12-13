@@ -134,6 +134,21 @@ kernel/net/wireless/cfg80211
 kernel/net/mac80211/mac80211
 "
 
+# The modules the encrypted disk needs, resolved the same way (from the
+# kernel's own modules.dep). They are separate from HW_ROOTS because the disk
+# is not hardware: without dm_mod and dm_crypt the init script logs
+# "dm-crypt unavailable - dm_mod/dm_crypt did not load" and creates an
+# UNENCRYPTED /root, which is the honest fallback but not what the docs
+# promised. xts and the AES implementations are dm-crypt's cipher deps.
+DM_ROOTS="
+kernel/drivers/md/dm-mod
+kernel/drivers/md/dm-crypt
+kernel/crypto/xts
+kernel/arch/x86/crypto/aesni-intel
+kernel/arch/x86/crypto/aes-x86_64
+kernel/crypto/aes_generic
+"
+
 mkdir -p "$CACHE"
 
 # ---- 1. the package (44 MB virt / 146 MB lts, cached) ----------------
@@ -205,14 +220,14 @@ closure_report() {
     dep=$MODSRC/modules.dep
     [ -f "$dep" ] || { echo "==> closure: no modules.dep in the package"; return 0; }
     roots=""
-    for r in $HW_ROOTS; do
+    for r in $HW_ROOTS $DM_ROOTS; do
         if [ -f "$MODSRC/$r.ko.gz" ]; then
             roots="$roots $r"
         else
             echo "    root not in this kernel: $r.ko"
         fi
     done
-    [ -n "$roots" ] || { echo "==> closure: none of the webcam/microphone modules exist in $PKG"; return 0; }
+    [ -n "$roots" ] || { echo "==> closure: none of the hardware/disk modules exist in $PKG"; return 0; }
 
     # BFS over modules.dep: path (no .ko.gz) -> space separated deps
     awk -v roots="$roots" '

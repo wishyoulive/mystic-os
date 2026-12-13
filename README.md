@@ -23,7 +23,7 @@ opens the launcher — it is more alive than it looks.*
 
 | | |
 |---|---|
-| **Desktop** | Our compositor paints every pixel: rounded windows with real shadows, six themes with per-theme icon styles and animation kinds, four wallpapers plus a **procedural, animated, draggable black hole** |
+| **Desktop** | Our compositor paints every pixel: rounded windows with real shadows, twelve themes with per-theme icon styles and animation kinds, eight backgrounds plus a **procedural, animated, draggable black hole** |
 | **Window manager** | Drag, resize, snap to edges, maximise, minimise, Alt+Tab, 60+ keyboard shortcuts with an on-screen reference (`Super+/`) |
 | **Launcher** | Grid of every app, or **type to search** — filters on name then bundle id, `Enter` runs the best match, `:` switches theme |
 | **Apps** | Terminal with a real pty and scrollback, Files, Settings, Monitor, Notes, Calculator (scientific, portrait), Store, System, Clock, Paint, 2048, Life, Mandelbrot (unbounded zoom), Sysmon, Viewer, Documents, Browser |
@@ -131,7 +131,7 @@ there is no multi-user support. See [docs/SECURITY.md](docs/SECURITY.md).
 
 Being explicit is cheaper than being trusted less:
 
-- **Video playback** — the `vlc` package builds (libVLC + 27 plugins, 38.8 MB)
+- **Video playback** — the `vlc` package builds (libVLC + 55 plugins, 39.2 MB)
   and the player links, but no frame has been decoded in the VM yet.
 - **TLS 1.3** — sites that require it fail with alert 70; our TLS is 1.2.
 - **Full HTML/CSS/JS** — our renderer is a real CSS box engine, not a browser

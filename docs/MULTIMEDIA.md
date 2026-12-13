@@ -130,7 +130,7 @@ routes to the same libraries, and the third is the player's own
                              `--library-path` work.
     lib/libvlc.so.5 -> libvlc.so.5.6.1
     lib/libvlccore.so.9 -> libvlccore.so.9.0.1
-    lib/... (153 libraries), lib/vlc/plugins/... (27 plugins)
+    lib/... (153 libraries), lib/vlc/plugins/... (55 plugins)
 
 Why the player is not static: a static musl program's `dlopen()` is a stub
 whose entire body is `__dl_seterr("Dynamic loading not supported")`. Building
@@ -477,7 +477,7 @@ call).
 - **`provision_media()` was compiled, not executed.** It runs against
   `/root`, which does not exist in this Windows host.
 - **VLC's plugin cache cannot be written inside the jail** (the bundle is
-  mounted read-only), so each start rescans 27 plugins. That is cheap and
+  mounted read-only), so each start rescans 55 plugins. That is cheap and
   produces at most one harmless message; a read-only bundle that tried to
   write into itself would be worse.
 - **Audio output** is described in 9.4: decoded, not played.

@@ -832,7 +832,7 @@ selftest: ok
 | Signing key stolen | Attacker publishes packages every image trusts | Rotate the key, ship a new image. No revocation path exists in this format. |
 | Replay of an old signed index | User installs an older package with a real vulnerability | Not mitigated: no expiry/timestamp. |
 | Mirror blocks or delays | Installs fail | Expected; availability is not a security property here. |
-| Cache directory pre-created by uid 1000 | Index swapped between check and read | `prepare_cache` refuses a foreign-owned cache and is called by `ensure_index` before any cached index is read (`stage/usr/bin/pkg:764`); `/tmp/pkg` is root-owned 0755. |
+| Cache directory pre-created by the app uid (2000 + slot) | Index swapped between check and read | `prepare_cache` refuses a foreign-owned cache and is called by `ensure_index` before any cached index is read (`stage/usr/bin/pkg:764`); `/tmp/pkg` is root-owned 0755. |
 | `tar` extracting as root | Files written outside the install dir | `tar_scan` rejects absolute members and `..` components before extraction, and `unpack_archive` verifies every member afterwards. |
 | Store "Available" list is unauthenticated | Names, versions, sizes and descriptions shown in the Store are attacker-chosen over plain HTTP; installs are still gated because `pkg` re-verifies before looking up the name | **Not mitigated yet**: `src/main.c` writes `/run/mystic/repo.index` with a plain `wget` (search for the path). Make `pkg update` the only writer, or have the Store verify before reading (see section 5). |
 
