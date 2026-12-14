@@ -40,11 +40,13 @@ mount_pseudo() {
     # Shared memory for the display protocol. Only the window server writes
     # here now: each jailed app gets its own tmpfs for /dev/shm (src/wmsrv.c,
     # "the sandbox plan"), so this mount holds one buffer per connected client
-    # and nothing else. The cap is arithmetic, not a guess: eight clients x
-    # one 1920x1080 buffer (1920*1080*4 = 8,294,400 B) = 66,355,200 B = 63.3
-    # MiB, so 128 MiB is twice the worst case. mode 1777 is the tmpfs default
+    # and nothing else. The cap is arithmetic, not a guess: sixteen clients
+    # (WM_MAX_CLIENTS) x one 1920x1080 buffer (1920*1080*4 = 8,294,400 B) =
+    # 132,710,400 B = 126.6 MiB, so 256 MiB leaves room for twice the worst
+    # case. (It was 128 MiB when the cap was eight; at sixteen that is a hard
+    # ceiling the sixteenth window would hit.) mode 1777 is the tmpfs default
     # made explicit; nosuid,nodev because nothing here is ever executable.
-    /bin/mount -t tmpfs -o size=128M,mode=1777,nosuid,nodev none /dev/shm 2>/dev/null
+    /bin/mount -t tmpfs -o size=256M,mode=1777,nosuid,nodev none /dev/shm 2>/dev/null
     # The sandbox's anchor directory. The window server makes it too (it must
     # work without this line), but doing it here means the very first launch
     # does not race the first mkdir. Owner root, 0755: an app never writes it.
