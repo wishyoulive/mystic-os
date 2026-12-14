@@ -8,6 +8,7 @@ browser, own package manager, own app sandbox — running on a Linux kernel.
 runs on a framebuffer, no GPU, no X11, no Wayland.
 
 [![Release](https://img.shields.io/github/v/release/wishyoulive/mystic-os?label=release&color=6f7bff)](https://github.com/wishyoulive/mystic-os/releases)
+[![CI](https://github.com/wishyoulive/mystic-os/actions/workflows/ci.yml/badge.svg)](https://github.com/wishyoulive/mystic-os/actions/workflows/ci.yml)
 [![Lines](https://img.shields.io/badge/own%20code-149k%20lines-8a6cff)](#size-and-scope)
 [![Licence](https://img.shields.io/badge/licence-MIT-4fd1c5)](LICENSE)
 [![Boot](https://img.shields.io/badge/boot-0.9%20s-4fd1c5)](#what-it-does)
