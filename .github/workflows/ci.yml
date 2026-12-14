@@ -1,0 +1,64 @@
+# Host checks that need no QEMU: the desktop and every app must compile for the
+# target, and the pure-function harnesses must pass. The guest-side claims in the
+# docs are verified by booting (tools/smoke.sh); this catches the regressions that
+# would otherwise be found by a person clicking through the desktop.
+name: build and host tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: python tools parse
+        run: |
+          python3 -m py_compile tools/*.py
+
+      - name: shell tools parse
+        run: |
+          for f in tools/*.sh image.sh run.sh; do
+            bash -n "$f" || exit 1
+          done
+
+      - name: desktop compiles for the target
+        run: |
+          zig cc -target x86_64-linux-musl -Os -Isrc -c src/main.c -o /tmp/main.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -c src/wmsrv.c -o /tmp/wmsrv.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -c src/font.c -o /tmp/font.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -c src/office.c -o /tmp/office.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -c src/img.c -o /tmp/img.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -Isrc/client -c src/client/apps/web.c -o /tmp/web.o
+          zig cc -target x86_64-linux-musl -Os -Isrc -Isrc/client -c src/client/apps/docview.c -o /tmp/docview.o
+
+      - name: window geometry
+        run: |
+          cc -Os -Isrc -o /tmp/wmgeom tools/tests/wmgeom.c
+          /tmp/wmgeom
+
+      - name: YUV conversion
+        run: |
+          cc -Os -Isrc -o /tmp/yuv tools/tests/yuv.c
+          /tmp/yuv
+
+      - name: document editing core
+        run: |
+          cc -Os -Isrc -Isrc/client -o /tmp/docedit tools/tests/docedit.c
+          /tmp/docedit
+
+      - name: URL resolution (RFC 3986 cases)
+        run: |
+          cc -Os -Isrc -Isrc/client -o /tmp/weburl tools/tests/weburl.c
+          /tmp/weburl
+
+      - name: signing self-test
+        run: python3 tools/sign-index.py selftest
