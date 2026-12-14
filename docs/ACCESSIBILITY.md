@@ -212,7 +212,7 @@ the per-app part in Files is what this work added.
 | `Ctrl+Alt+Enter` | terminal |
 | `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | text larger / smaller / normal |
 | `Ctrl+Alt+1…9` | theme by number; `Ctrl+Alt+T` next theme, `Ctrl+Alt+W` wallpaper |
-| `Super+?`, or `F1` when no window is focused | shortcut panel (page up/down, `Home`) |
+| `Super+/`, or `F1` when no window is focused | shortcut panel (page up/down, `Home`) |
 | `Ctrl+Alt+L` | lock screen; type the password, `Enter`, `Backspace` |
 | `Print` / `Alt+Print` | screenshot screen / window |
 | `Super+N` | do not disturb |
