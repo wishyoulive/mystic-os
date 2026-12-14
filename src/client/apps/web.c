@@ -24,13 +24,14 @@
  *    6. draw the lines, scroll them, and follow links you click
  *
  *  HTTPS is real. http:// and https:// take the same path through the
- *  HTTP code: only the transport differs. https:// runs over a TLS 1.2
- *  session (src/client/tls.c) with SNI, chain validation against the
- *  Mozilla roots in /etc/ssl/certs/ca-bundle.crt, a host-name check and
- *  an expiry check. A bare host name typed in the address bar means
- *  https://, exactly as it does in a modern browser. The title row shows
- *  a lock and the scheme, and the status bar shows the negotiated TLS
- *  version, cipher suite, certificate CN and expiry date.
+ *  HTTP code: only the transport differs. https:// tries TLS 1.3 first
+ *  and falls back to the TLS 1.2 engine (src/client/tls.c), with SNI,
+ *  chain validation against the Mozilla roots in
+ *  /etc/ssl/certs/ca-bundle.crt, a host-name check and an expiry check.
+ *  A bare host name typed in the address bar means https://, exactly as
+ *  it does in a modern browser. The title row shows a lock and the
+ *  scheme, and the status bar shows the negotiated TLS version, cipher
+ *  suite, certificate CN and expiry date.
  *
  *  It renders a real CSS subset: colours, text alignment, line height,
  *  and block boxes with margins, padding, top and bottom borders,
@@ -1134,7 +1135,8 @@ static int http_parse(char *raw, long rawlen, HttpResponse *r, char **body, long
  *
  *  Four socket-shaped operations plus one question ("is this
  *  connection private?"). There is exactly one implementation, over
- *  a TCP socket, and it picks plain HTTP or TLS 1.2 from the scheme
+ *  a TCP socket, and it picks plain HTTP or TLS (1.3, then 1.2 fallback)
+ *  from the scheme
  *  of the address it is handed: https goes through src/client/tls.c,
  *  which refuses to complete the handshake unless the chain, the name
  *  and the dates all check out. Everything above this struct - the
@@ -1300,13 +1302,27 @@ static WebStream *net_open(const char *host, const char *port, int https,
 
     char terr[WEB_ERR_MAX];
     terr[0] = 0;
-    s->tls = tls_connect(s, tls_bio_read, tls_bio_write, host, terr, sizeof(terr));
-    if (!s->tls) {
+    TlsConn *tc = tls13_connect(s, tls_bio_read, tls_bio_write, host,
+                                terr, sizeof(terr));
+    if (!tc && strncmp(terr, "TLS12:", 6) == 0) {
+        /* The server chose TLS 1.2 (or refused our 1.3 ClientHello with
+         * alert 70). Reconnect cleanly and run the existing BearSSL 1.2
+         * engine; the first connection only carried a ClientHello. */
+        close(s->fd);
+        free(s);
+        s = tcp_open(host, port, err, esz);
+        if (!s) return NULL;
+        terr[0] = 0;
+        tc = tls_connect(s, tls_bio_read, tls_bio_write, host,
+                         terr, sizeof(terr));
+    }
+    if (!tc) {
         snprintf(err, esz, "%s", terr[0] ? terr : "TLS handshake failed");
         close(s->fd);
         free(s);
         return NULL;
     }
+    s->tls = tc;
     return s;
 }
 
@@ -1426,12 +1442,12 @@ typedef struct {
     char  tls13_detail[WEB_ERR_MAX];
 } Fetch;
 
-/* The sentence the page body and the status bar show when a server speaks
- * nothing older than TLS 1.3. BearSSL's client is pinned to TLS 1.2 (see
- * tls.h), so the handshake cannot succeed; what this browser can do is say
- * which side is refusing and why. */
+/* The sentence the page body and the status bar show when a server rejects
+ * both the TLS 1.3 ClientHello and the TLS 1.2 fallback with alert 70
+ * (protocol_version). What this browser can do is say which side is
+ * refusing and why. */
 #define WEB_TLS13_LINE \
-    "this server requires TLS 1.3, which this browser does not speak"
+    "this server refused both TLS 1.3 and TLS 1.2 (protocol_version)"
 
 /* Read the alert number out of the transport's failure text. tls.c is the
  * only code that can see the handshake, and its report has one fixed

@@ -1,13 +1,15 @@
 /* ============================================================
  *  Mystic OS - TLS client (the part we wrote)
  *
- *  A real TLS 1.2 client for the browser. It runs over the TCP
- *  socket the browser already opened, does the handshake with SNI,
- *  validates the server's chain against the Mozilla root bundle
- *  shipped at /etc/ssl/certs/ca-bundle.crt, checks the host name
- *  and the validity dates, and then gives the caller an ordinary
- *  byte stream (read/write/close) so the HTTP code above it does
- *  not change between http:// and https://.
+ *  A real TLS 1.3 (RFC 8446) client for the browser, with the
+ *  existing BearSSL TLS 1.2 engine kept as the fallback for servers
+ *  that do not speak 1.3. It runs over the TCP socket the browser
+ *  already opened, does the handshake with SNI, validates the
+ *  server's chain against the Mozilla root bundle shipped at
+ *  /etc/ssl/certs/ca-bundle.crt, checks the host name and the
+ *  validity dates, and then gives the caller an ordinary byte
+ *  stream (read/write/close) so the HTTP code above it does not
+ *  change between http:// and https://.
  *
  *  The cryptography, record layer and X.509 path validation are
  *  BearSSL 0.6 by Thomas Pornin (MIT licence, https://bearssl.org),
@@ -18,12 +20,17 @@
  *
  *  What is enforced, exactly:
  *
- *    - protocol: TLS 1.2 only (the engine's version range is pinned
- *      to BR_TLS12 on both ends; a server that only offers 1.3 or
- *      1.1 and below makes the handshake fail)
+ *    - protocol: TLS 1.3 first (handshake, key schedule and record
+ *      layer implemented below on top of the vendored BearSSL
+ *      primitives); when a server chooses TLS 1.2 (or refuses 1.3
+ *      with alert 70) tls13_connect() returns with an error beginning
+ *      "TLS12:" and the caller reconnects through the pinned TLS 1.2
+ *      BearSSL engine in tls_connect(). TLS 1.1 and below stay refused.
  *    - cipher suites: AEAD only, forward secret only
- *        ECDHE-ECDSA/RSA with CHACHA20-POLY1305-SHA256,
- *        AES-128-GCM-SHA256 or AES-256-GCM-SHA384
+ *        TLS 1.3: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+ *                 TLS_CHACHA20_POLY1305_SHA256 over X25519 or P-256
+ *        TLS 1.2: ECDHE-ECDSA/RSA with CHACHA20-POLY1305-SHA256,
+ *                 AES-128-GCM-SHA256 or AES-256-GCM-SHA384
  *      No CBC, no 3DES, no static RSA key exchange.
  *    - certificate chain: every signature is verified up to a root
  *      in the bundled Mozilla store (br_x509_minimal); the root must
@@ -33,9 +40,10 @@
  *      matched against the certificate's dNSName SANs (falling back
  *      to the subject CN only when there is no SAN), like a browser.
  *    - time: notBefore <= now <= notAfter, from the system clock.
- *    - signatures: RSA PKCS#1 v1.5 (2048..4096 bit keys) and ECDSA
- *      P-256/P-384/P-521, hashed with SHA-1/224/256/384/512 as the
- *      certificate says. MD5 signatures are refused by BearSSL.
+ *    - signatures: RSA PKCS#1 v1.5 (2048..4096 bit keys), ECDSA
+ *      P-256/P-384/P-521, and (for TLS 1.3 CertificateVerify only)
+ *      RSA-PSS with SHA-256/384/512 via our own EMSA-PSS-VERIFY over
+ *      br_rsa_i32_public. MD5 signatures are refused by BearSSL.
  *    - RSA-PSS signatures on certificates are NOT supported by this
  *      validation engine; a chain signed that way fails closed with
  *      "certificate signature is not supported". (TLS 1.2 itself is
@@ -43,13 +51,15 @@
  *      ECDSA.)
  *
  *  If any check fails the handshake is aborted before one byte of
- *  application data is sent; tls_connect() returns NULL and fills
- *  `err` with the reason. There is no "continue anyway" path.
+ *  application data is sent; tls13_connect() / tls_connect() return
+ *  NULL and fill `err` with the reason. There is no "continue anyway"
+ *  path.
  * ============================================================ */
 #include "tls.h"
 
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14524,6 +14534,8 @@ typedef struct {
     uint32_t nb_days, nb_secs, na_days, na_secs;
 } TlsX509;
 
+typedef struct Tls13State Tls13State;
+
 struct TlsConn {
     void *ioctx;
     TlsReadFn  rd;
@@ -14533,6 +14545,8 @@ struct TlsConn {
     TlsX509 xc;
     br_sslio_context ioc;
     unsigned char *iobuf;
+
+    Tls13State *t13;     /* non-NULL: this session is TLS 1.3          */
 
     TlsInfo info;
     int failed;
@@ -15120,6 +15134,12 @@ static const char *br_error_text(int e, const char *host, char *buf, size_t sz) 
             return "the server's certificate chain is too long";
         case BR_ERR_X509_DN_MISMATCH:
             return "the certificate chain's issuer/subject names do not link up";
+        case BR_ERR_X509_UNSUPPORTED:
+            return "the server's certificate uses a signature or feature this browser does not support";
+        case BR_ERR_X509_TRUNCATED:
+            return "the server sent a truncated certificate chain";
+        case BR_ERR_X509_EMPTY_CHAIN:
+            return "the server sent no certificates";
         case BR_ERR_IO:
             return "the connection was closed while TLS was negotiating";
         default:
@@ -15364,6 +15384,1554 @@ TlsConn *tls_connect(void *ioctx, TlsReadFn rd, TlsWriteFn wr,
     return t;
 }
 
+/* ============================================================
+ *  TLS 1.3 client (RFC 8446)
+ *
+ *  Implemented here on top of the BearSSL primitives vendored in
+ *  this translation unit: HKDF from br_hmac_*, X25519 / P-256 from
+ *  br_ec_all_m31, AES-GCM from br_aes_ct64_ctr_* + br_ghash_ctmul64,
+ *  ChaCha20-Poly1305 from br_chacha20_ct_run + br_poly1305_ctmul_run,
+ *  transcript hashes from the br_hash_class vtables, ECDSA from
+ *  br_ecdsa_i31_vrfy_asn1, RSA from br_rsa_i32_public with our own
+ *  EMSA-PSS-VERIFY (RFC 8017 9.1.2, MGF1, salt length = hash length).
+ *  Chain validation reuses the same TlsX509 wrapper as the 1.2 path.
+ *
+ *  This is a full handshake without PSK: X25519 or secp256r1 key
+ *  exchange with both shares sent in the ClientHello, AEAD suites
+ *  0x1301..0x1303, server certificate + CertificateVerify + Finished
+ *  verified before the client Finished is sent. No 0-RTT, no
+ *  HelloRetryRequest, no client certificates. Anything unexpected
+ *  fails closed before application data flows.
+ * ============================================================ */
+#define T13_MAX_FRAG      16384
+#define T13_MAX_RECORD    (16384 + 256)
+#define T13_MAX_HS        (1u << 20)
+
+#define T13_SUITE_AES128  0x1301
+#define T13_SUITE_AES256  0x1302
+#define T13_SUITE_CHACHA  0x1303
+
+/* Handshake message types */
+#define T13_HS_CLIENT_HELLO        1
+#define T13_HS_SERVER_HELLO        2
+#define T13_HS_NEW_SESSION_TICKET  4
+#define T13_HS_ENCRYPTED_EXT       8
+#define T13_HS_CERTIFICATE        11
+#define T13_HS_CERT_REQUEST       13
+#define T13_HS_CERT_VERIFY        15
+#define T13_HS_FINISHED           20
+#define T13_HS_KEY_UPDATE         24
+
+typedef struct {
+    const unsigned char *p;
+    size_t len, off;
+} T13Rdr;
+
+typedef struct {
+    unsigned char *p;
+    size_t cap, n;
+    int ok;
+} T13Wr;
+
+struct Tls13State {
+    TlsConn *conn;
+    void *ioctx;
+    TlsReadFn rd;
+    TlsWriteFn wr;
+    char host[256];
+    char err[256];
+    int failed;
+    int eof;
+    int expect_sh;
+    int established;
+
+    int suite;
+    const br_hash_class *dig;
+    size_t hlen;
+    size_t keylen;
+    int is_gcm;
+
+    unsigned char wkey[32], wiv[12];
+    unsigned char rkey[32], riv[12];
+    unsigned char wsecret[48], rsecret[48];
+    uint64_t wseq, rseq;
+    int read_enc, write_enc;
+
+    br_hash_compat_context th;
+    unsigned char rec[T13_MAX_RECORD];
+    unsigned char out[5 + T13_MAX_RECORD + 32];
+    unsigned char app[T13_MAX_FRAG];
+    size_t app_len, app_off;
+
+    unsigned char *hs;
+    size_t hs_len, hs_cap;
+};
+
+static int t13_err(Tls13State *st, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(st->err, sizeof(st->err), fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+static unsigned t13_get16(const unsigned char *p) {
+    return ((unsigned)p[0] << 8) | (unsigned)p[1];
+}
+
+static unsigned t13_get24(const unsigned char *p) {
+    return ((unsigned)p[0] << 16) | ((unsigned)p[1] << 8) | (unsigned)p[2];
+}
+
+static int t13_rd_u8(T13Rdr *r, unsigned *v) {
+    if (r->off + 1 > r->len) return -1;
+    *v = r->p[r->off++];
+    return 0;
+}
+
+static int t13_rd_u16(T13Rdr *r, unsigned *v) {
+    if (r->off + 2 > r->len) return -1;
+    *v = t13_get16(r->p + r->off);
+    r->off += 2;
+    return 0;
+}
+
+static int t13_rd_u24(T13Rdr *r, unsigned *v) {
+    if (r->off + 3 > r->len) return -1;
+    *v = t13_get24(r->p + r->off);
+    r->off += 3;
+    return 0;
+}
+
+static int t13_rd_bytes(T13Rdr *r, const unsigned char **p, size_t n) {
+    if (n > r->len - r->off) return -1;
+    *p = r->p + r->off;
+    r->off += n;
+    return 0;
+}
+
+static void t13_wr_u8(T13Wr *w, unsigned v) {
+    if (w->n + 1 > w->cap) { w->ok = 0; return; }
+    w->p[w->n++] = (unsigned char)v;
+}
+
+static void t13_wr_u16(T13Wr *w, unsigned v) {
+    if (w->n + 2 > w->cap) { w->ok = 0; return; }
+    w->p[w->n++] = (unsigned char)(v >> 8);
+    w->p[w->n++] = (unsigned char)v;
+}
+
+static void t13_wr_bytes(T13Wr *w, const void *p, size_t n) {
+    if (n > w->cap - w->n) { w->ok = 0; return; }
+    if (n) memcpy(w->p + w->n, p, n);
+    w->n += n;
+}
+
+/* Backpatch a 16-bit length covering the bytes written since `pos`. */
+static void t13_wr_patch16(T13Wr *w, size_t pos) {
+    if (!w->ok || pos + 2 > w->n) { w->ok = 0; return; }
+    size_t n = w->n - pos - 2;
+    if (n > 0xFFFF) { w->ok = 0; return; }
+    w->p[pos] = (unsigned char)(n >> 8);
+    w->p[pos + 1] = (unsigned char)n;
+}
+
+static int t13_ct_equal(const unsigned char *a, const unsigned char *b, size_t n) {
+    unsigned char d = 0;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static void t13_enc64be(unsigned char *dst, uint64_t x) {
+    for (int i = 0; i < 8; i++)
+        dst[i] = (unsigned char)(x >> (56 - 8 * i));
+}
+
+/* ---- hash / HMAC / HKDF ----------------------------------- */
+
+static void t13_hash_bytes(const br_hash_class *dig,
+                           const void *data, size_t len, unsigned char *out) {
+    br_hash_compat_context hc;
+    hc.vtable = dig;
+    dig->init(&hc.vtable);
+    if (len) dig->update(&hc.vtable, data, len);
+    dig->out(&hc.vtable, out);
+}
+
+static void t13_hmac_hash(const br_hash_class *dig,
+                          const unsigned char *key, size_t keylen,
+                          const void *data, size_t dlen, unsigned char *out) {
+    br_hmac_key_context kc;
+    br_hmac_context hc;
+    br_hmac_key_init(&kc, dig, key, keylen);
+    br_hmac_init(&hc, &kc, 0);
+    if (dlen) br_hmac_update(&hc, data, dlen);
+    br_hmac_out(&hc, out);
+}
+
+static void t13_hkdf_extract(const br_hash_class *dig, size_t hlen,
+                             const unsigned char *salt, size_t saltlen,
+                             const unsigned char *ikm, size_t ikmlen,
+                             unsigned char *out) {
+    unsigned char zero[64];
+    memset(zero, 0, sizeof(zero));
+    if (!salt || saltlen == 0) { salt = zero; saltlen = hlen; }
+    t13_hmac_hash(dig, salt, saltlen, ikm, ikmlen, out);
+    memset(zero, 0, sizeof(zero));
+}
+
+static void t13_hkdf_expand(const br_hash_class *dig, size_t hlen,
+                            const unsigned char *secret, size_t secretlen,
+                            const unsigned char *info, size_t infolen,
+                            unsigned char *out, size_t outlen) {
+    br_hmac_key_context kc;
+    br_hmac_key_init(&kc, dig, secret, secretlen);
+    unsigned char t[64], cb;
+    size_t off = 0;
+    while (off < outlen) {
+        br_hmac_context hc;
+        br_hmac_init(&hc, &kc, 0);
+        if (off > 0) br_hmac_update(&hc, t, hlen);
+        if (infolen) br_hmac_update(&hc, info, infolen);
+        cb = (unsigned char)(off / hlen + 1);
+        br_hmac_update(&hc, &cb, 1);
+        br_hmac_out(&hc, t);
+        size_t take = outlen - off;
+        if (take > hlen) take = hlen;
+        memcpy(out + off, t, take);
+        off += take;
+    }
+    memset(t, 0, sizeof(t));
+}
+
+static void t13_expand_label(const br_hash_class *dig, size_t hlen,
+                             const unsigned char *secret, size_t secretlen,
+                             const char *label,
+                             const unsigned char *ctx, size_t ctxlen,
+                             unsigned char *out, size_t outlen) {
+    unsigned char info[2 + 1 + 6 + 255 + 1 + 255];
+    size_t llen = strlen(label);
+    size_t o = 0;
+    if (llen > 249) llen = 249;
+    if (ctxlen > 255) ctxlen = 255;
+    info[o++] = (unsigned char)(outlen >> 8);
+    info[o++] = (unsigned char)outlen;
+    info[o++] = (unsigned char)(6 + llen);
+    memcpy(info + o, "tls13 ", 6); o += 6;
+    memcpy(info + o, label, llen); o += llen;
+    info[o++] = (unsigned char)ctxlen;
+    if (ctxlen) { memcpy(info + o, ctx, ctxlen); o += ctxlen; }
+    t13_hkdf_expand(dig, hlen, secret, secretlen, info, o, out, outlen);
+}
+
+static void t13_derive_secret(const br_hash_class *dig, size_t hlen,
+                              const unsigned char *secret, const char *label,
+                              const unsigned char *transhash,
+                              unsigned char *out) {
+    t13_expand_label(dig, hlen, secret, hlen, label, transhash, hlen,
+                     out, hlen);
+}
+
+static void t13_key_iv(const br_hash_class *dig, size_t hlen,
+                       const unsigned char *secret, size_t keylen,
+                       unsigned char *key, unsigned char iv[12]) {
+    t13_expand_label(dig, hlen, secret, hlen, "key", NULL, 0, key, keylen);
+    t13_expand_label(dig, hlen, secret, hlen, "iv", NULL, 0, iv, 12);
+}
+
+static void t13_transcript_update(Tls13State *st, const void *data, size_t len) {
+    if (len) st->th.vtable->update(&st->th.vtable, data, len);
+}
+
+static void t13_transcript_hash(const Tls13State *st, unsigned char *out) {
+    st->th.vtable->out(&st->th.vtable, out);
+}
+
+/* ---- AEAD -------------------------------------------------- */
+
+static void t13_gcm_tag(const unsigned char *key, size_t keylen,
+                        const unsigned char iv[12],
+                        const unsigned char *aad, size_t aadlen,
+                        const unsigned char *ct, size_t ctlen,
+                        unsigned char tag[16]) {
+    br_aes_ct64_ctr_keys ctr;
+    unsigned char zero12[12], h[16], j0[16], y[16], lb[16];
+    memset(zero12, 0, sizeof(zero12));
+    memset(h, 0, sizeof(h));
+    memset(j0, 0, sizeof(j0));
+    memset(y, 0, sizeof(y));
+    br_aes_ct64_ctr_init(&ctr, key, keylen);
+    br_aes_ct64_ctr_run(&ctr, zero12, 0, h, 16);   /* E_K(0^128) */
+    br_aes_ct64_ctr_run(&ctr, iv, 1, j0, 16);      /* E_K(J0) */
+    if (aadlen) br_ghash_ctmul64(y, h, aad, aadlen);
+    if (ctlen) br_ghash_ctmul64(y, h, ct, ctlen);
+    t13_enc64be(lb, (uint64_t)aadlen * 8);
+    t13_enc64be(lb + 8, (uint64_t)ctlen * 8);
+    br_ghash_ctmul64(y, h, lb, 16);
+    for (int i = 0; i < 16; i++) tag[i] = (unsigned char)(y[i] ^ j0[i]);
+}
+
+static void t13_gcm_encrypt(const unsigned char *key, size_t keylen,
+                            const unsigned char iv[12],
+                            unsigned char *data, size_t len,
+                            const unsigned char *aad, size_t aadlen,
+                            unsigned char tag[16]) {
+    br_aes_ct64_ctr_keys ctr;
+    br_aes_ct64_ctr_init(&ctr, key, keylen);
+    if (len) br_aes_ct64_ctr_run(&ctr, iv, 2, data, len);
+    t13_gcm_tag(key, keylen, iv, aad, aadlen, data, len, tag);
+}
+
+static int t13_gcm_decrypt(const unsigned char *key, size_t keylen,
+                           const unsigned char iv[12],
+                           unsigned char *data, size_t len,
+                           const unsigned char *aad, size_t aadlen,
+                           const unsigned char tag[16]) {
+    unsigned char expect[16];
+    br_aes_ct64_ctr_keys ctr;
+    t13_gcm_tag(key, keylen, iv, aad, aadlen, data, len, expect);
+    if (!t13_ct_equal(expect, tag, 16)) return 0;
+    br_aes_ct64_ctr_init(&ctr, key, keylen);
+    if (len) br_aes_ct64_ctr_run(&ctr, iv, 2, data, len);
+    return 1;
+}
+
+static void t13_chacha_encrypt(const unsigned char *key,
+                               const unsigned char iv[12],
+                               unsigned char *data, size_t len,
+                               const unsigned char *aad, size_t aadlen,
+                               unsigned char tag[16]) {
+    br_poly1305_ctmul_run(key, iv, data, len, aad, aadlen, tag,
+                          &br_chacha20_ct_run, 1);
+}
+
+static int t13_chacha_decrypt(const unsigned char *key,
+                              const unsigned char iv[12],
+                              unsigned char *data, size_t len,
+                              const unsigned char *aad, size_t aadlen,
+                              const unsigned char tag[16]) {
+    unsigned char got[16];
+    br_poly1305_ctmul_run(key, iv, data, len, aad, aadlen, got,
+                          &br_chacha20_ct_run, 0);
+    return t13_ct_equal(got, tag, 16);
+}
+
+/* ---- RSA-PSS / MGF1 / CertificateVerify -------------------- */
+
+static void t13_mgf1(const br_hash_class *dig, size_t hlen,
+                     const unsigned char *seed, size_t seedlen,
+                     unsigned char *out, size_t outlen) {
+    unsigned char buf[64 + 4], tmp[64];
+    memcpy(buf, seed, seedlen);
+    size_t off = 0;
+    uint32_t counter = 0;
+    while (off < outlen) {
+        buf[seedlen] = (unsigned char)(counter >> 24);
+        buf[seedlen + 1] = (unsigned char)(counter >> 16);
+        buf[seedlen + 2] = (unsigned char)(counter >> 8);
+        buf[seedlen + 3] = (unsigned char)counter;
+        t13_hash_bytes(dig, buf, seedlen + 4, tmp);
+        size_t take = outlen - off;
+        if (take > hlen) take = hlen;
+        memcpy(out + off, tmp, take);
+        off += take;
+        counter++;
+    }
+}
+
+/* EMSA-PSS-VERIFY (RFC 8017 9.1.2) with salt length == hash length. */
+static int t13_rsa_pss_verify(const br_rsa_public_key *pk,
+                              const br_hash_class *dig, size_t hlen,
+                              const unsigned char *mhash,
+                              const unsigned char *sig, size_t siglen) {
+    const unsigned char *n = pk->n;
+    size_t nlen = pk->nlen;
+    while (nlen > 0 && *n == 0) { n++; nlen--; }
+    if (nlen == 0 || nlen > 512 || siglen != nlen) return 0;
+
+    unsigned char buf[512];
+    memcpy(buf, sig, nlen);
+    if (!br_rsa_i32_public(buf, nlen, pk)) return 0;
+
+    size_t modbits = (nlen - 1) * 8;
+    unsigned char top = n[0];
+    while (top) { modbits++; top >>= 1; }
+    if (modbits < 2) return 0;
+    size_t embits = modbits - 1;
+    size_t emlen = (embits + 7) / 8;
+    if (emlen > nlen || emlen < 2 * hlen + 2) return 0;
+    const unsigned char *em = buf + (nlen - emlen);
+    if (em[emlen - 1] != 0xBC) return 0;
+
+    size_t dblen = emlen - hlen - 1;
+    const unsigned char *h = em + dblen;
+    const unsigned char *masked = em;
+    unsigned char dbmask[512], db[512];
+    t13_mgf1(dig, hlen, h, hlen, dbmask, dblen);
+
+    size_t zbits = 8 * emlen - embits;
+    unsigned char mask = 0xFF;
+    if (zbits > 0) {
+        mask = (unsigned char)(0xFFu >> zbits);
+        if (masked[0] & (unsigned char)~mask) return 0;
+    }
+    for (size_t i = 0; i < dblen; i++)
+        db[i] = (unsigned char)(masked[i] ^ dbmask[i]);
+    if (zbits > 0) db[0] &= mask;
+
+    size_t pslen = emlen - 2 * hlen - 2;
+    for (size_t i = 0; i < pslen; i++)
+        if (db[i] != 0) return 0;
+    if (db[pslen] != 0x01) return 0;
+    const unsigned char *salt = db + pslen + 1;
+
+    unsigned char mprime[8 + 64 + 64], h2[64];
+    memset(mprime, 0, 8);
+    memcpy(mprime + 8, mhash, hlen);
+    memcpy(mprime + 8 + hlen, salt, hlen);
+    t13_hash_bytes(dig, mprime, 8 + 2 * hlen, h2);
+    return t13_ct_equal(h2, h, hlen);
+}
+
+static int t13_verify_cert_verify(Tls13State *st,
+                                  const unsigned char *body, size_t blen,
+                                  const br_x509_pkey *pk, unsigned usages,
+                                  const unsigned char *transhash) {
+    T13Rdr r = { body, blen, 0 };
+    unsigned scheme, siglen;
+    const unsigned char *sig;
+    if (t13_rd_u16(&r, &scheme) != 0 || t13_rd_u16(&r, &siglen) != 0 ||
+        t13_rd_bytes(&r, &sig, siglen) != 0 || r.off != r.len)
+        return t13_err(st, "malformed CertificateVerify message");
+    if (!pk) return t13_err(st, "no server public key for CertificateVerify");
+    if (!(usages & BR_KEYTYPE_SIGN))
+        return t13_err(st, "the server certificate key is not allowed for signing");
+
+    const br_hash_class *sdig = NULL;
+    const unsigned char *oid = NULL;
+    size_t shlen = 0;
+    int kind = 0;   /* 1 = ECDSA, 2 = RSA-PSS, 3 = RSA PKCS#1 v1.5 */
+    switch (scheme) {
+        case 0x0403:
+            sdig = &br_sha256_vtable; shlen = 32; kind = 1;
+            if (pk->key_type != BR_KEYTYPE_EC ||
+                pk->key.ec.curve != BR_EC_secp256r1)
+                return t13_err(st, "certificate key does not match ECDSA P-256 scheme");
+            break;
+        case 0x0503:
+            sdig = &br_sha384_vtable; shlen = 48; kind = 1;
+            if (pk->key_type != BR_KEYTYPE_EC ||
+                pk->key.ec.curve != BR_EC_secp384r1)
+                return t13_err(st, "certificate key does not match ECDSA P-384 scheme");
+            break;
+        case 0x0804:
+            sdig = &br_sha256_vtable; shlen = 32; kind = 2;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA-PSS scheme");
+            break;
+        case 0x0805:
+            sdig = &br_sha384_vtable; shlen = 48; kind = 2;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA-PSS scheme");
+            break;
+        case 0x0806:
+            sdig = &br_sha512_vtable; shlen = 64; kind = 2;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA-PSS scheme");
+            break;
+        case 0x0401:
+            sdig = &br_sha256_vtable; shlen = 32; kind = 3;
+            oid = BR_HASH_OID_SHA256;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA scheme");
+            break;
+        case 0x0501:
+            sdig = &br_sha384_vtable; shlen = 48; kind = 3;
+            oid = BR_HASH_OID_SHA384;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA scheme");
+            break;
+        case 0x0601:
+            sdig = &br_sha512_vtable; shlen = 64; kind = 3;
+            oid = BR_HASH_OID_SHA512;
+            if (pk->key_type != BR_KEYTYPE_RSA)
+                return t13_err(st, "certificate key does not match RSA scheme");
+            break;
+        default:
+            return t13_err(st, "server used an unoffered signature scheme 0x%04x", scheme);
+    }
+
+    static const char ctxstr[] = "TLS 1.3, server CertificateVerify";
+    unsigned char content[64 + 33 + 1 + 64];
+    size_t off = 0;
+    memset(content, 0x20, 64); off = 64;
+    memcpy(content + off, ctxstr, 33); off += 33;
+    content[off++] = 0;
+    memcpy(content + off, transhash, st->hlen); off += st->hlen;
+    unsigned char digest[64];
+    t13_hash_bytes(sdig, content, off, digest);
+
+    int ok = 0;
+    if (kind == 1) {
+        ok = br_ecdsa_i31_vrfy_asn1(&br_ec_all_m31, digest, shlen,
+                                    &pk->key.ec, sig, siglen) != 0;
+    } else if (kind == 2) {
+        ok = t13_rsa_pss_verify(&pk->key.rsa, sdig, shlen, digest,
+                                sig, siglen);
+    } else {
+        unsigned char outhash[64];
+        if (br_rsa_i32_pkcs1_vrfy(sig, siglen, oid, shlen,
+                                  &pk->key.rsa, outhash))
+            ok = t13_ct_equal(outhash, digest, shlen);
+    }
+    if (!ok)
+        return t13_err(st, "the server's handshake signature is invalid (scheme 0x%04x, %u bytes)", scheme, siglen);
+    return 0;
+}
+
+/* ---- record layer ----------------------------------------- */
+
+static const char *t13_alert_text(unsigned desc) {
+    switch (desc) {
+        case 0: return "close_notify";
+        case 10: return "unexpected_message";
+        case 20: return "bad_record_mac";
+        case 22: return "record_overflow";
+        case 40: return "handshake_failure";
+        case 42: return "bad_certificate";
+        case 43: return "unsupported_certificate";
+        case 44: return "certificate_revoked";
+        case 45: return "certificate_expired";
+        case 46: return "certificate_unknown";
+        case 47: return "illegal_parameter";
+        case 48: return "unknown_ca";
+        case 49: return "access_denied";
+        case 50: return "decode_error";
+        case 51: return "decrypt_error";
+        case 70: return "protocol_version";
+        case 71: return "insufficient_security";
+        case 80: return "internal_error";
+        case 90: return "user_canceled";
+        case 109: return "missing_extension";
+        case 112: return "unrecognized_name";
+        case 116: return "certificate_required";
+        default: return "alert";
+    }
+}
+
+/* 1 on full read, 0 on EOF before the first byte, -1 on error/truncation. */
+static int t13_read_exact(Tls13State *st, unsigned char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        long n = st->rd(st->ioctx, buf + off, len - off);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0) return off == 0 ? 0 : -1;
+        return -1;
+    }
+    return 1;
+}
+
+static int t13_write_all(Tls13State *st, const unsigned char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        long n = st->wr(st->ioctx, buf + off, len - off);
+        if (n <= 0) return t13_err(st, "the connection was closed while TLS was writing");
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+/* Returns 0 with a plaintext record in *pdata, 1 on EOF / close_notify,
+ * -1 on error (st->err set). */
+static int t13_recv_record(Tls13State *st, int *ptype,
+                           unsigned char **pdata, size_t *plen) {
+    for (;;) {
+        unsigned char hdr[5];
+        int r = t13_read_exact(st, hdr, 5);
+        if (r == 0) return 1;
+        if (r < 0) { t13_err(st, "the connection was closed while TLS was reading"); return -1; }
+        unsigned outer = hdr[0];
+        unsigned ver = t13_get16(hdr + 1);
+        size_t len = t13_get16(hdr + 3);
+        if (ver != 0x0303) {
+            t13_err(st, "TLS 1.3 record has legacy version 0x%04x", ver);
+            return -1;
+        }
+        if (len > sizeof(st->rec)) {
+            t13_err(st, "TLS 1.3 record is too large (%lu bytes)", (unsigned long)len);
+            return -1;
+        }
+        if (!st->read_enc) {
+            if (len > T13_MAX_FRAG) {
+                t13_err(st, "plaintext TLS 1.3 record is too large");
+                return -1;
+            }
+            r = t13_read_exact(st, st->rec, len);
+            if (r != 1) { t13_err(st, "the connection was closed while TLS was reading"); return -1; }
+            if (outer == 20) continue;                 /* compatibility CCS */
+            if (outer == 21) {
+                if (len != 2) { t13_err(st, "malformed TLS 1.3 alert"); return -1; }
+                unsigned desc = st->rec[1];
+                if (desc == 0) return 1;
+                if (desc == 70 && st->expect_sh) {
+                    snprintf(st->err, sizeof(st->err),
+                             "TLS12: the server refused TLS 1.3 with alert 70 (protocol_version)");
+                    return -1;
+                }
+                t13_err(st, "TLS 1.3: server sent alert %u (%s)", desc, t13_alert_text(desc));
+                return -1;
+            }
+            if (outer != 22) {
+                t13_err(st, "unexpected TLS 1.3 record type %u before encryption", outer);
+                return -1;
+            }
+            *ptype = 22; *pdata = st->rec; *plen = len;
+            return 0;
+        }
+
+        if (outer == 20) {
+            r = t13_read_exact(st, st->rec, len);
+            if (r != 1) { t13_err(st, "the connection was closed while TLS was reading"); return -1; }
+            if (len == 1 && st->rec[0] == 1) continue;  /* middlebox CCS */
+            t13_err(st, "malformed TLS 1.3 ChangeCipherSpec record");
+            return -1;
+        }
+        if (outer != 23) {
+            t13_err(st, "unexpected TLS 1.3 outer record type %u", outer);
+            return -1;
+        }
+        if (len < 17) {
+            t13_err(st, "encrypted TLS 1.3 record is too short");
+            return -1;
+        }
+        r = t13_read_exact(st, st->rec, len);
+        if (r != 1) { t13_err(st, "the connection was closed while TLS was reading"); return -1; }
+        if (st->rseq == UINT64_MAX) {
+            t13_err(st, "TLS 1.3 record sequence number exhausted");
+            return -1;
+        }
+        unsigned char nonce[12], tag[16];
+        memcpy(nonce, st->riv, 12);
+        for (int i = 0; i < 8; i++)
+            nonce[4 + i] ^= (unsigned char)(st->rseq >> (56 - 8 * i));
+        size_t ctlen = len - 16;
+        memcpy(tag, st->rec + ctlen, 16);
+        int ok = st->is_gcm
+            ? t13_gcm_decrypt(st->rkey, st->keylen, nonce, st->rec, ctlen, hdr, 5, tag)
+            : t13_chacha_decrypt(st->rkey, nonce, st->rec, ctlen, hdr, 5, tag);
+        if (!ok) {
+            t13_err(st, "TLS 1.3 record authentication failed (the connection is not private)");
+            return -1;
+        }
+        st->rseq++;
+        size_t ptlen = ctlen;
+        while (ptlen > 0 && st->rec[ptlen - 1] == 0) ptlen--;
+        if (ptlen == 0) {
+            t13_err(st, "encrypted TLS 1.3 record has no inner content type");
+            return -1;
+        }
+        unsigned inner = st->rec[ptlen - 1];
+        ptlen--;
+        if (inner == 21) {
+            if (ptlen != 2) { t13_err(st, "malformed TLS 1.3 alert"); return -1; }
+            unsigned desc = st->rec[1];
+            if (desc == 0) return 1;
+            t13_err(st, "TLS 1.3: server sent alert %u (%s)", desc, t13_alert_text(desc));
+            return -1;
+        }
+        if (inner != 22 && inner != 23) {
+            t13_err(st, "unexpected TLS 1.3 inner content type %u", inner);
+            return -1;
+        }
+        *ptype = (int)inner; *pdata = st->rec; *plen = ptlen;
+        return 0;
+    }
+}
+
+static int t13_write_record(Tls13State *st, int type,
+                            const unsigned char *data, size_t len) {
+    unsigned char hdr[5];
+    if (len > T13_MAX_FRAG + 1) return t13_err(st, "TLS 1.3 write fragment too large");
+    if (!st->write_enc) {
+        if (len > T13_MAX_FRAG) return t13_err(st, "plaintext TLS 1.3 record too large");
+        hdr[0] = (unsigned char)type;
+        hdr[1] = 0x03; hdr[2] = 0x03;
+        hdr[3] = (unsigned char)(len >> 8); hdr[4] = (unsigned char)len;
+        if (t13_write_all(st, hdr, 5) != 0) return -1;
+        return t13_write_all(st, data, len);
+    }
+    size_t innerlen = len + 1;
+    size_t ctlen = innerlen + 16;
+    if (ctlen > T13_MAX_RECORD) return t13_err(st, "TLS 1.3 record too large");
+    if (st->wseq == UINT64_MAX) return t13_err(st, "TLS 1.3 record sequence number exhausted");
+    hdr[0] = 23;
+    hdr[1] = 0x03; hdr[2] = 0x03;
+    hdr[3] = (unsigned char)(ctlen >> 8); hdr[4] = (unsigned char)ctlen;
+    memcpy(st->out + 5, data, len);
+    st->out[5 + len] = (unsigned char)type;
+    unsigned char nonce[12], tag[16];
+    memcpy(nonce, st->wiv, 12);
+    for (int i = 0; i < 8; i++)
+        nonce[4 + i] ^= (unsigned char)(st->wseq >> (56 - 8 * i));
+    if (st->is_gcm)
+        t13_gcm_encrypt(st->wkey, st->keylen, nonce, st->out + 5, innerlen, hdr, 5, tag);
+    else
+        t13_chacha_encrypt(st->wkey, nonce, st->out + 5, innerlen, hdr, 5, tag);
+    memcpy(st->out + 5 + innerlen, tag, 16);
+    st->wseq++;
+    if (t13_write_all(st, hdr, 5) != 0) return -1;
+    return t13_write_all(st, st->out + 5, ctlen);
+}
+
+static int t13_send_hs(Tls13State *st, const unsigned char *msg, size_t len) {
+    size_t off = 0;
+    if (len == 0) return 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > T13_MAX_FRAG) chunk = T13_MAX_FRAG;
+        if (t13_write_record(st, 22, msg + off, chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static void t13_send_alert(Tls13State *st, unsigned desc) {
+    char saved[256];
+    memcpy(saved, st->err, sizeof(saved));
+    unsigned char a[2] = { 2, (unsigned char)desc };
+    (void)t13_write_record(st, 21, a, 2);
+    memcpy(st->err, saved, sizeof(saved));
+}
+
+/* ---- handshake message buffer ----------------------------- */
+
+static int t13_hs_append(Tls13State *st, const unsigned char *data, size_t len) {
+    if (len == 0) return 0;
+    if (len > T13_MAX_HS - st->hs_len)
+        return t13_err(st, "TLS 1.3 handshake message is too large");
+    if (st->hs_len + len > st->hs_cap) {
+        size_t nc = st->hs_cap ? st->hs_cap * 2 : 4096;
+        while (nc < st->hs_len + len) nc *= 2;
+        if (nc > T13_MAX_HS) nc = T13_MAX_HS;
+        unsigned char *np = realloc(st->hs, nc);
+        if (!np) return t13_err(st, "out of memory accumulating TLS 1.3 handshake");
+        st->hs = np;
+        st->hs_cap = nc;
+    }
+    memcpy(st->hs + st->hs_len, data, len);
+    st->hs_len += len;
+    return 0;
+}
+
+static void t13_hs_drop(Tls13State *st, size_t n) {
+    if (n >= st->hs_len) { st->hs_len = 0; return; }
+    memmove(st->hs, st->hs + n, st->hs_len - n);
+    st->hs_len -= n;
+}
+
+/* Wait until a complete handshake message is buffered. During the
+ * handshake rejects application data; used before `established`. */
+static int t13_get_hs(Tls13State *st, unsigned char **msg, size_t *mlen) {
+    for (;;) {
+        if (st->hs_len >= 4) {
+            size_t blen = t13_get24(st->hs + 1);
+            if (blen > T13_MAX_HS) return t13_err(st, "TLS 1.3 handshake message is too large");
+            if (st->hs_len >= 4 + blen) {
+                *msg = st->hs;
+                *mlen = 4 + blen;
+                return 0;
+            }
+        }
+        int type;
+        unsigned char *data;
+        size_t dlen;
+        int r = t13_recv_record(st, &type, &data, &dlen);
+        if (r == 1) return t13_err(st, "the connection was closed during the TLS 1.3 handshake");
+        if (r < 0) return -1;
+        if (type == 23)
+            return t13_err(st, "the server sent application data before the handshake finished");
+        if (type != 22) continue;
+        if (t13_hs_append(st, data, dlen) != 0) return -1;
+    }
+}
+
+/* ---- handshake message parsers ---------------------------- */
+
+static int t13_set_suite(Tls13State *st, unsigned suite) {
+    switch (suite) {
+        case T13_SUITE_AES128:
+            st->dig = &br_sha256_vtable;
+            st->hlen = 32;
+            st->keylen = 16;
+            st->is_gcm = 1;
+            break;
+        case T13_SUITE_AES256:
+            st->dig = &br_sha384_vtable;
+            st->hlen = 48;
+            st->keylen = 32;
+            st->is_gcm = 1;
+            break;
+        case T13_SUITE_CHACHA:
+            st->dig = &br_sha256_vtable;
+            st->hlen = 32;
+            st->keylen = 32;
+            st->is_gcm = 0;
+            break;
+        default:
+            return -1;
+    }
+    st->suite = (int)suite;
+    return 0;
+}
+
+static int t13_build_client_hello(Tls13State *st,
+                                  const unsigned char random[32],
+                                  const unsigned char sid[32],
+                                  const unsigned char *xpub, size_t xpublen,
+                                  const unsigned char *ppub, size_t ppublen,
+                                  unsigned char *out, size_t cap, size_t *outlen) {
+    unsigned char body[512];
+    T13Wr w = { body, sizeof(body), 0, 1 };
+    size_t hostlen = strlen(st->host);
+    if (hostlen == 0 || hostlen > 253)
+        return t13_err(st, "host name is too long for SNI");
+
+    t13_wr_u8(&w, 0x03); t13_wr_u8(&w, 0x03);
+    t13_wr_bytes(&w, random, 32);
+    t13_wr_u8(&w, 32);
+    t13_wr_bytes(&w, sid, 32);
+    t13_wr_u16(&w, 6);
+    t13_wr_u16(&w, T13_SUITE_AES128);
+    t13_wr_u16(&w, T13_SUITE_AES256);
+    t13_wr_u16(&w, T13_SUITE_CHACHA);
+    t13_wr_u8(&w, 1); t13_wr_u8(&w, 0);              /* null compression */
+
+    size_t exts_pos = w.n;
+    t13_wr_u16(&w, 0);
+    /* server_name */
+    t13_wr_u16(&w, 0x0000);
+    size_t sni_elen = w.n; t13_wr_u16(&w, 0);
+    size_t sni_lpos = w.n; t13_wr_u16(&w, 0);
+    t13_wr_u8(&w, 0);
+    t13_wr_u16(&w, (unsigned)hostlen);
+    t13_wr_bytes(&w, st->host, hostlen);
+    t13_wr_patch16(&w, sni_lpos);
+    t13_wr_patch16(&w, sni_elen);
+    /* supported_versions: TLS 1.3 only */
+    t13_wr_u16(&w, 0x002b);
+    t13_wr_u16(&w, 3);
+    t13_wr_u8(&w, 2);
+    t13_wr_u16(&w, 0x0304);
+    /* supported_groups: x25519, secp256r1 */
+    t13_wr_u16(&w, 0x000a);
+    t13_wr_u16(&w, 6);
+    t13_wr_u16(&w, 4);
+    t13_wr_u16(&w, 0x001d);
+    t13_wr_u16(&w, 0x0017);
+    /* signature_algorithms */
+    static const uint16_t sigalgs[] = {
+        0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601
+    };
+    t13_wr_u16(&w, 0x000d);
+    t13_wr_u16(&w, 2 + sizeof(sigalgs));
+    t13_wr_u16(&w, sizeof(sigalgs));
+    for (size_t i = 0; i < sizeof(sigalgs) / sizeof(sigalgs[0]); i++)
+        t13_wr_u16(&w, sigalgs[i]);
+    /* key_share: X25519 and P-256 */
+    t13_wr_u16(&w, 0x0033);
+    size_t ks_elen = w.n; t13_wr_u16(&w, 0);
+    size_t ks_vec = w.n; t13_wr_u16(&w, 0);
+    t13_wr_u16(&w, 0x001d);
+    t13_wr_u16(&w, (unsigned)xpublen);
+    t13_wr_bytes(&w, xpub, xpublen);
+    t13_wr_u16(&w, 0x0017);
+    t13_wr_u16(&w, (unsigned)ppublen);
+    t13_wr_bytes(&w, ppub, ppublen);
+    t13_wr_patch16(&w, ks_vec);
+    t13_wr_patch16(&w, ks_elen);
+    t13_wr_patch16(&w, exts_pos);
+    if (!w.ok || w.n + 4 > cap)
+        return t13_err(st, "ClientHello does not fit in the handshake buffer");
+    out[0] = T13_HS_CLIENT_HELLO;
+    out[1] = (unsigned char)(w.n >> 16);
+    out[2] = (unsigned char)(w.n >> 8);
+    out[3] = (unsigned char)w.n;
+    memcpy(out + 4, body, w.n);
+    *outlen = 4 + w.n;
+    return 0;
+}
+
+/* Returns 0 ok, 1 = server chose TLS 1.2/older (st->err begins "TLS12:"),
+ * -1 error. */
+static int t13_parse_server_hello(Tls13State *st,
+                                  const unsigned char *body, size_t blen,
+                                  const unsigned char our_sid[32],
+                                  unsigned *out_group,
+                                  unsigned char out_pub[65], size_t *out_publen) {
+    T13Rdr r = { body, blen, 0 };
+    unsigned legacy_ver, sidlen, cipher, comp, exts_len;
+    const unsigned char *random, *sid, *exts;
+    static const unsigned char HRR_MAGIC[32] = {
+        0xcf,0x21,0xad,0x74,0xe5,0x9a,0x61,0x11,
+        0xbe,0x1d,0x8c,0x02,0x1e,0x65,0xb8,0x91,
+        0xc2,0xa2,0x11,0x16,0x7a,0xbb,0x8c,0x5e,
+        0x07,0x9e,0x09,0xe2,0xc8,0xa8,0x33,0x9c
+    };
+    if (t13_rd_u16(&r, &legacy_ver) != 0 ||
+        t13_rd_bytes(&r, &random, 32) != 0 ||
+        t13_rd_u8(&r, &sidlen) != 0 ||
+        t13_rd_bytes(&r, &sid, sidlen) != 0 ||
+        t13_rd_u16(&r, &cipher) != 0 ||
+        t13_rd_u8(&r, &comp) != 0 ||
+        t13_rd_u16(&r, &exts_len) != 0 ||
+        t13_rd_bytes(&r, &exts, exts_len) != 0 ||
+        r.off != r.len)
+        return t13_err(st, "malformed ServerHello");
+
+    if (!memcmp(random, HRR_MAGIC, 32))
+        return t13_err(st, "TLS 1.3 HelloRetryRequest is not supported by this client");
+    if (sidlen != 32 || memcmp(sid, our_sid, 32) != 0)
+        return t13_err(st, "ServerHello legacy_session_id_echo does not match");
+    if (comp != 0)
+        return t13_err(st, "ServerHello selects a non-null compression method");
+
+    int found_sv = 0, found_ks = 0;
+    unsigned sv = 0, ks_group = 0, ks_len = 0;
+    const unsigned char *ks = NULL;
+    T13Rdr e = { exts, exts_len, 0 };
+    while (e.off < e.len) {
+        unsigned et, el;
+        const unsigned char *ed;
+        if (t13_rd_u16(&e, &et) != 0 || t13_rd_u16(&e, &el) != 0 ||
+            t13_rd_bytes(&e, &ed, el) != 0)
+            return t13_err(st, "malformed ServerHello extension");
+        if (et == 0x002b) {
+            if (el != 2) return t13_err(st, "malformed supported_versions in ServerHello");
+            found_sv = 1;
+            sv = t13_get16(ed);
+        } else if (et == 0x0033) {
+            T13Rdr kr = { ed, el, 0 };
+            if (t13_rd_u16(&kr, &ks_group) != 0 ||
+                t13_rd_u16(&kr, &ks_len) != 0 ||
+                t13_rd_bytes(&kr, &ks, ks_len) != 0 ||
+                kr.off != kr.len)
+                return t13_err(st, "malformed key_share in ServerHello");
+            found_ks = 1;
+        }
+    }
+    if (!found_sv || sv != 0x0304) {
+        if (legacy_ver == 0x0303 && (!found_sv || sv == 0x0303)) {
+            snprintf(st->err, sizeof(st->err),
+                     "TLS12: server chose TLS 1.2 or older (legacy_version 0x%04x, supported_versions %s)",
+                     legacy_ver, found_sv ? "not 1.3" : "absent");
+            return 1;
+        }
+        return t13_err(st, "server selected unsupported TLS version (legacy 0x%04x, offered_version 0x%04x)",
+                       legacy_ver, sv);
+    }
+    if (legacy_ver != 0x0303)
+        return t13_err(st, "ServerHello has wrong legacy_version 0x%04x", legacy_ver);
+    if (cipher != T13_SUITE_AES128 && cipher != T13_SUITE_AES256 &&
+        cipher != T13_SUITE_CHACHA)
+        return t13_err(st, "server chose cipher suite 0x%04x we did not offer", cipher);
+    if (t13_set_suite(st, cipher) != 0)
+        return t13_err(st, "unsupported TLS 1.3 cipher suite 0x%04x", cipher);
+    if (!found_ks)
+        return t13_err(st, "ServerHello is missing the key_share extension");
+    if (ks_group == 0x001d) {
+        if (ks_len != 32)
+            return t13_err(st, "server X25519 key share has length %u", ks_len);
+    } else if (ks_group == 0x0017) {
+        if (ks_len != 65 || !ks || ks[0] != 0x04)
+            return t13_err(st, "server P-256 key share is not an uncompressed point");
+    } else {
+        return t13_err(st, "server chose key share group 0x%04x we did not offer", ks_group);
+    }
+    memcpy(out_pub, ks, ks_len);
+    *out_publen = ks_len;
+    *out_group = ks_group;
+    return 0;
+}
+
+static int t13_parse_encrypted_extensions(Tls13State *st,
+                                          const unsigned char *body, size_t blen) {
+    T13Rdr r = { body, blen, 0 };
+    unsigned exts_len;
+    const unsigned char *exts;
+    if (t13_rd_u16(&r, &exts_len) != 0 ||
+        t13_rd_bytes(&r, &exts, exts_len) != 0 || r.off != r.len)
+        return t13_err(st, "malformed EncryptedExtensions");
+    T13Rdr e = { exts, exts_len, 0 };
+    while (e.off < e.len) {
+        unsigned et, el;
+        const unsigned char *ed;
+        if (t13_rd_u16(&e, &et) != 0 || t13_rd_u16(&e, &el) != 0 ||
+            t13_rd_bytes(&e, &ed, el) != 0)
+            return t13_err(st, "malformed EncryptedExtensions entry");
+        (void)et; (void)ed;
+    }
+    return 0;
+}
+
+static int t13_parse_certificate(Tls13State *st,
+                                 const unsigned char *body, size_t blen,
+                                 const br_x509_pkey **out_pk,
+                                 unsigned *out_usages) {
+    T13Rdr r = { body, blen, 0 };
+    unsigned ctxlen, listlen;
+    const unsigned char *list;
+    if (t13_rd_u8(&r, &ctxlen) != 0 || ctxlen != 0 ||
+        t13_rd_u24(&r, &listlen) != 0 ||
+        t13_rd_bytes(&r, &list, listlen) != 0 || r.off != r.len)
+        return t13_err(st, "malformed server Certificate message");
+
+    TlsConn *t = st->conn;
+    TlsX509 *wrap = &t->xc;
+    memset(wrap, 0, sizeof(*wrap));
+    wrap->vtable = &TX_VTABLE;
+    br_x509_minimal_init(&wrap->min, &br_sha256_vtable, g_ta, g_nta);
+    br_x509_minimal_set_hash(&wrap->min, br_sha1_ID,   &br_sha1_vtable);
+    br_x509_minimal_set_hash(&wrap->min, br_sha224_ID, &br_sha224_vtable);
+    br_x509_minimal_set_hash(&wrap->min, br_sha256_ID, &br_sha256_vtable);
+    br_x509_minimal_set_hash(&wrap->min, br_sha384_ID, &br_sha384_vtable);
+    br_x509_minimal_set_hash(&wrap->min, br_sha512_ID, &br_sha512_vtable);
+    br_x509_minimal_set_rsa(&wrap->min, &br_rsa_i32_pkcs1_vrfy);
+    br_x509_minimal_set_ecdsa(&wrap->min, &br_ec_all_m31,
+                              &br_ecdsa_i31_vrfy_asn1);
+    time_t now = time(NULL);
+    if (now <= 0)
+        return t13_err(st, "the system clock is not set (%ld), so certificate dates cannot be checked",
+                       (long)now);
+    br_x509_minimal_set_time(&wrap->min,
+                             (uint32_t)(now / 86400) + TLS_DAYS_EPOCH,
+                             (uint32_t)(now % 86400));
+
+    const br_x509_class **xc = &wrap->vtable;
+    (*xc)->start_chain(xc, st->host);
+    T13Rdr cr = { list, listlen, 0 };
+    int ncerts = 0;
+    while (cr.off < cr.len) {
+        unsigned clen, extlen;
+        const unsigned char *cert, *exts;
+        if (t13_rd_u24(&cr, &clen) != 0 || clen == 0 ||
+            t13_rd_bytes(&cr, &cert, clen) != 0 ||
+            t13_rd_u16(&cr, &extlen) != 0 ||
+            t13_rd_bytes(&cr, &exts, extlen) != 0)
+            return t13_err(st, "malformed certificate entry in server Certificate message");
+        (void)exts;
+        (*xc)->start_cert(xc, clen);
+        (*xc)->append(xc, cert, clen);
+        (*xc)->end_cert(xc);
+        ncerts++;
+    }
+    if (ncerts == 0)
+        return t13_err(st, "server sent an empty certificate chain");
+    unsigned verr = (*xc)->end_chain(xc);
+    if (verr != 0) {
+        char b[192], tmp[192];
+        const char *msg = br_error_text((int)verr, st->host, tmp, sizeof(tmp));
+        snprintf(b, sizeof(b), "%s", msg);
+        return t13_err(st, "%s", b);
+    }
+    unsigned usages = 0;
+    const br_x509_pkey *pk = (*xc)->get_pkey(xc, &usages);
+    if (!pk)
+        return t13_err(st, "certificate validation produced no public key");
+    *out_pk = pk;
+    *out_usages = usages;
+    return 0;
+}
+
+static int t13_update_keys(Tls13State *st, int is_read) {
+    unsigned char newsec[64], key[32], iv[12];
+    unsigned char *sec = is_read ? st->rsecret : st->wsecret;
+    t13_expand_label(st->dig, st->hlen, sec, st->hlen, "traffic upd",
+                     NULL, 0, newsec, st->hlen);
+    memcpy(sec, newsec, st->hlen);
+    t13_key_iv(st->dig, st->hlen, sec, st->keylen, key, iv);
+    if (is_read) {
+        memcpy(st->rkey, key, st->keylen);
+        memcpy(st->riv, iv, 12);
+        st->rseq = 0;
+    } else {
+        memcpy(st->wkey, key, st->keylen);
+        memcpy(st->wiv, iv, 12);
+        st->wseq = 0;
+    }
+    memset(newsec, 0, sizeof(newsec));
+    memset(key, 0, sizeof(key));
+    return 0;
+}
+
+static int t13_process_post_hs(Tls13State *st,
+                               const unsigned char *msg, size_t mlen) {
+    unsigned type = msg[0];
+    size_t blen = t13_get24(msg + 1);
+    if (4 + blen != mlen)
+        return t13_err(st, "malformed post-handshake message");
+    const unsigned char *body = msg + 4;
+    if (type == T13_HS_NEW_SESSION_TICKET) {
+        /* We do not resume sessions; a well-formed ticket is ignored. */
+        return 0;
+    }
+    if (type == T13_HS_KEY_UPDATE) {
+        if (blen != 1 || body[0] > 1)
+            return t13_err(st, "malformed KeyUpdate message");
+        int requested = body[0] == 1;
+        t13_update_keys(st, 1);
+        if (requested) {
+            unsigned char ku[5] = { T13_HS_KEY_UPDATE, 0, 0, 1, 0 };
+            if (t13_send_hs(st, ku, sizeof(ku)) != 0) return -1;
+            t13_update_keys(st, 0);
+        }
+        return 0;
+    }
+    if (type == T13_HS_CERT_REQUEST)
+        return t13_err(st, "server requested post-handshake client authentication (not supported)");
+    return t13_err(st, "unexpected post-handshake TLS 1.3 message type %u", type);
+}
+
+static int t13_drain_post_hs(Tls13State *st) {
+    while (st->hs_len >= 4) {
+        size_t blen = t13_get24(st->hs + 1);
+        if (blen > T13_MAX_HS)
+            return t13_err(st, "TLS 1.3 post-handshake message is too large");
+        if (st->hs_len < 4 + blen) return 0;
+        if (t13_process_post_hs(st, st->hs, 4 + blen) != 0) return -1;
+        t13_hs_drop(st, 4 + blen);
+    }
+    return 0;
+}
+
+static void t13_state_free(TlsConn *t) {
+    if (!t) return;
+    if (t->t13) {
+        if (t->t13->hs) free(t->t13->hs);
+        memset(t->t13, 0, sizeof(*t->t13));
+        free(t->t13);
+        t->t13 = NULL;
+    }
+    free(t);
+}
+
+/* ---- public TLS 1.3 connection ---------------------------- */
+
+TlsConn *tls13_connect(void *ioctx, TlsReadFn rd, TlsWriteFn wr,
+                       const char *hostname, char *err, size_t esz) {
+    if (err && esz) err[0] = 0;
+    if (!ioctx || !rd || !wr || !hostname || !*hostname) {
+        snprintf(err, esz, "tls13_connect: missing argument");
+        return NULL;
+    }
+    if (strlen(hostname) > 253) {
+        snprintf(err, esz, "host name is too long");
+        return NULL;
+    }
+    if (trust_ensure(err, esz) != 0) return NULL;
+    time_t now = time(NULL);
+    if (now <= 0) {
+        snprintf(err, esz, "the system clock is not set (%ld), so certificate dates cannot be checked",
+                 (long)now);
+        return NULL;
+    }
+
+    TlsConn *t = calloc(1, sizeof(*t));
+    if (!t) { snprintf(err, esz, "out of memory"); return NULL; }
+    Tls13State *st = calloc(1, sizeof(*st));
+    if (!st) { free(t); snprintf(err, esz, "out of memory"); return NULL; }
+    t->t13 = st;
+    st->conn = t;
+    st->ioctx = ioctx;
+    st->rd = rd;
+    st->wr = wr;
+    st->expect_sh = 1;
+    snprintf(st->host, sizeof(st->host), "%s", hostname);
+
+    unsigned char client_random[32], session_id[32], seed[32];
+    unsigned char xpriv[BR_EC_KBUF_PRIV_MAX_SIZE];
+    unsigned char ppriv[BR_EC_KBUF_PRIV_MAX_SIZE];
+    unsigned char xpub[BR_EC_KBUF_PUB_MAX_SIZE];
+    unsigned char ppub[BR_EC_KBUF_PUB_MAX_SIZE];
+    unsigned char ch[512], sh_copy[1024];
+    size_t chlen = 0, shlen = 0;
+    unsigned char *msg = NULL;
+    size_t mlen = 0;
+    unsigned srv_group = 0;
+    unsigned char srv_pub[65];
+    size_t srv_pub_len = 0;
+    unsigned char shared[65];
+    size_t sharedlen = 0;
+    unsigned char zeros[64], empty_hash[64];
+    unsigned char early_secret[64], derived[64], handshake_secret[64];
+    unsigned char th_sh[64], c_hs[64], s_hs[64];
+    unsigned char th_cert[64], th_cv[64], th_sfin[64];
+    unsigned char master[64], derived2[64], c_ap[64], s_ap[64];
+    unsigned char cfin_key[64], cfin_verify[64], sfin_key[64], expect[64];
+    unsigned char cfin_msg[4 + 64];
+    const br_x509_pkey *pk = NULL;
+    unsigned usages = 0;
+    int rc = -1;
+
+    memset(client_random, 0, sizeof(client_random));
+    memset(session_id, 0, sizeof(session_id));
+    memset(seed, 0, sizeof(seed));
+    memset(xpriv, 0, sizeof(xpriv));
+    memset(ppriv, 0, sizeof(ppriv));
+    memset(xpub, 0, sizeof(xpub));
+    memset(ppub, 0, sizeof(ppub));
+    memset(ch, 0, sizeof(ch));
+    memset(sh_copy, 0, sizeof(sh_copy));
+    memset(srv_pub, 0, sizeof(srv_pub));
+    memset(shared, 0, sizeof(shared));
+    memset(zeros, 0, sizeof(zeros));
+    memset(empty_hash, 0, sizeof(empty_hash));
+    memset(early_secret, 0, sizeof(early_secret));
+    memset(derived, 0, sizeof(derived));
+    memset(handshake_secret, 0, sizeof(handshake_secret));
+    memset(th_sh, 0, sizeof(th_sh));
+    memset(c_hs, 0, sizeof(c_hs));
+    memset(s_hs, 0, sizeof(s_hs));
+    memset(th_cert, 0, sizeof(th_cert));
+    memset(th_cv, 0, sizeof(th_cv));
+    memset(th_sfin, 0, sizeof(th_sfin));
+    memset(master, 0, sizeof(master));
+    memset(derived2, 0, sizeof(derived2));
+    memset(c_ap, 0, sizeof(c_ap));
+    memset(s_ap, 0, sizeof(s_ap));
+    memset(cfin_key, 0, sizeof(cfin_key));
+    memset(cfin_verify, 0, sizeof(cfin_verify));
+    memset(sfin_key, 0, sizeof(sfin_key));
+    memset(expect, 0, sizeof(expect));
+    memset(cfin_msg, 0, sizeof(cfin_msg));
+
+    if (!fill_random(client_random, sizeof(client_random)) ||
+        !fill_random(session_id, sizeof(session_id)) ||
+        !fill_random(seed, sizeof(seed))) {
+        snprintf(err, esz, "no secure random source (/dev/urandom or getrandom)");
+        goto done;
+    }
+
+    br_hmac_drbg_context drbg;
+    br_hmac_drbg_init(&drbg, &br_sha256_vtable, seed, sizeof(seed));
+    const br_prng_class **rngp = &drbg.vtable;
+    br_ec_private_key xsk, psk;
+    br_ec_public_key xpk, ppk;
+    memset(&xsk, 0, sizeof(xsk));
+    memset(&psk, 0, sizeof(psk));
+    memset(&xpk, 0, sizeof(xpk));
+    memset(&ppk, 0, sizeof(ppk));
+    size_t xklen = br_ec_keygen(rngp, &br_ec_all_m31, &xsk, xpriv,
+                                BR_EC_curve25519);
+    size_t pklen = br_ec_keygen(rngp, &br_ec_all_m31, &psk, ppriv,
+                                BR_EC_secp256r1);
+    memset(&drbg, 0, sizeof(drbg));
+    memset(seed, 0, sizeof(seed));
+    if (!xklen || !pklen) {
+        snprintf(err, esz, "TLS 1.3 key generation failed");
+        goto done;
+    }
+    size_t xpublen = br_ec_compute_pub(&br_ec_all_m31, &xpk, xpub, &xsk);
+    size_t ppublen = br_ec_compute_pub(&br_ec_all_m31, &ppk, ppub, &psk);
+    if (xpublen != 32 || ppublen != 65) {
+        snprintf(err, esz, "TLS 1.3 key share encoding failed");
+        goto done;
+    }
+
+    if (t13_build_client_hello(st, client_random, session_id,
+                               xpub, xpublen, ppub, ppublen,
+                               ch, sizeof(ch), &chlen) != 0)
+        goto done;
+    if (t13_send_hs(st, ch, chlen) != 0) goto done;
+
+    if (t13_get_hs(st, &msg, &mlen) != 0) goto done;
+    if (msg[0] != T13_HS_SERVER_HELLO) {
+        snprintf(st->err, sizeof(st->err), "expected ServerHello, got handshake type %u", msg[0]);
+        goto done;
+    }
+    if (mlen > sizeof(sh_copy)) {
+        snprintf(st->err, sizeof(st->err), "ServerHello is too large");
+        goto done;
+    }
+    memcpy(sh_copy, msg, mlen);
+    shlen = mlen;
+    {
+        int pr = t13_parse_server_hello(st, msg + 4, mlen - 4, session_id,
+                                        &srv_group, srv_pub, &srv_pub_len);
+        if (pr != 0) goto done;   /* pr == 1 leaves st->err beginning "TLS12:" */
+    }
+    st->expect_sh = 0;
+
+    /* The transcript hash uses the suite hash, now known. */
+    st->th.vtable = st->dig;
+    st->dig->init(&st->th.vtable);
+    t13_transcript_update(st, ch, chlen);
+    t13_transcript_update(st, sh_copy, shlen);
+    t13_hs_drop(st, mlen);
+
+    if (srv_group == 0x001d) {
+        memcpy(shared, srv_pub, 32);
+        if (!br_ec_all_m31.mul(shared, 32, xsk.x, xsk.xlen, BR_EC_curve25519)) {
+            snprintf(st->err, sizeof(st->err), "X25519 key exchange failed");
+            goto done;
+        }
+        int nz = 0;
+        for (int i = 0; i < 32; i++) nz |= shared[i];
+        if (!nz) {
+            snprintf(st->err, sizeof(st->err), "X25519 shared secret is all zero");
+            goto done;
+        }
+        sharedlen = 32;
+    } else {
+        unsigned char point[65];
+        memcpy(point, srv_pub, 65);
+        if (!br_ec_all_m31.mul(point, 65, psk.x, psk.xlen, BR_EC_secp256r1)) {
+            snprintf(st->err, sizeof(st->err), "P-256 key exchange failed");
+            goto done;
+        }
+        size_t xlen = 0;
+        size_t xoff = br_ec_all_m31.xoff(BR_EC_secp256r1, &xlen);
+        if (xlen != 32 || xoff + xlen > 65) {
+            snprintf(st->err, sizeof(st->err), "P-256 shared secret encoding is unexpected");
+            goto done;
+        }
+        memcpy(shared, point + xoff, xlen);
+        sharedlen = xlen;
+    }
+    memset(xpriv, 0, sizeof(xpriv));
+    memset(ppriv, 0, sizeof(ppriv));
+
+    t13_hash_bytes(st->dig, "", 0, empty_hash);
+    t13_hkdf_extract(st->dig, st->hlen, NULL, 0, zeros, st->hlen, early_secret);
+    t13_derive_secret(st->dig, st->hlen, early_secret, "derived", empty_hash, derived);
+    t13_hkdf_extract(st->dig, st->hlen, derived, st->hlen, shared, sharedlen, handshake_secret);
+    memset(shared, 0, sizeof(shared));
+
+    t13_transcript_hash(st, th_sh);
+    t13_derive_secret(st->dig, st->hlen, handshake_secret, "c hs traffic", th_sh, c_hs);
+    t13_derive_secret(st->dig, st->hlen, handshake_secret, "s hs traffic", th_sh, s_hs);
+    t13_key_iv(st->dig, st->hlen, c_hs, st->keylen, st->wkey, st->wiv);
+    t13_key_iv(st->dig, st->hlen, s_hs, st->keylen, st->rkey, st->riv);
+    st->wseq = 0; st->rseq = 0;
+    st->write_enc = 1; st->read_enc = 1;
+
+    /* EncryptedExtensions */
+    if (t13_get_hs(st, &msg, &mlen) != 0) goto done;
+    if (msg[0] != T13_HS_ENCRYPTED_EXT) {
+        snprintf(st->err, sizeof(st->err), "expected EncryptedExtensions, got handshake type %u", msg[0]);
+        goto done;
+    }
+    if (t13_parse_encrypted_extensions(st, msg + 4, mlen - 4) != 0) goto done;
+    t13_transcript_update(st, msg, mlen);
+    t13_hs_drop(st, mlen);
+
+    /* Certificate */
+    if (t13_get_hs(st, &msg, &mlen) != 0) goto done;
+    if (msg[0] != T13_HS_CERTIFICATE) {
+        snprintf(st->err, sizeof(st->err), "expected Certificate, got handshake type %u", msg[0]);
+        goto done;
+    }
+    if (t13_parse_certificate(st, msg + 4, mlen - 4, &pk, &usages) != 0) goto done;
+    t13_transcript_update(st, msg, mlen);
+    t13_hs_drop(st, mlen);
+
+    /* CertificateVerify */
+    if (t13_get_hs(st, &msg, &mlen) != 0) goto done;
+    if (msg[0] != T13_HS_CERT_VERIFY) {
+        snprintf(st->err, sizeof(st->err), "expected CertificateVerify, got handshake type %u", msg[0]);
+        goto done;
+    }
+    t13_transcript_hash(st, th_cert);
+    if (t13_verify_cert_verify(st, msg + 4, mlen - 4, pk, usages, th_cert) != 0)
+        goto done;
+    t13_transcript_update(st, msg, mlen);
+    t13_hs_drop(st, mlen);
+
+    /* Server Finished */
+    if (t13_get_hs(st, &msg, &mlen) != 0) goto done;
+    if (msg[0] != T13_HS_FINISHED) {
+        snprintf(st->err, sizeof(st->err), "expected Finished, got handshake type %u", msg[0]);
+        goto done;
+    }
+    if (mlen - 4 != st->hlen) {
+        snprintf(st->err, sizeof(st->err), "server Finished has the wrong length");
+        goto done;
+    }
+    t13_transcript_hash(st, th_cv);
+    t13_expand_label(st->dig, st->hlen, s_hs, st->hlen, "finished",
+                     NULL, 0, sfin_key, st->hlen);
+    t13_hmac_hash(st->dig, sfin_key, st->hlen, th_cv, st->hlen, expect);
+    if (!t13_ct_equal(msg + 4, expect, st->hlen)) {
+        snprintf(st->err, sizeof(st->err),
+                 "the TLS 1.3 server Finished check failed (the connection is not private)");
+        goto done;
+    }
+    t13_transcript_update(st, msg, mlen);
+    t13_hs_drop(st, mlen);
+
+    /* Master secret and application traffic secrets (through server Finished). */
+    t13_transcript_hash(st, th_sfin);
+    t13_derive_secret(st->dig, st->hlen, handshake_secret, "derived", empty_hash, derived2);
+    t13_hkdf_extract(st->dig, st->hlen, derived2, st->hlen, zeros, st->hlen, master);
+    t13_derive_secret(st->dig, st->hlen, master, "c ap traffic", th_sfin, c_ap);
+    t13_derive_secret(st->dig, st->hlen, master, "s ap traffic", th_sfin, s_ap);
+
+    /* Client Finished under the client handshake key. */
+    t13_expand_label(st->dig, st->hlen, c_hs, st->hlen, "finished",
+                     NULL, 0, cfin_key, st->hlen);
+    t13_hmac_hash(st->dig, cfin_key, st->hlen, th_sfin, st->hlen, cfin_verify);
+    cfin_msg[0] = T13_HS_FINISHED;
+    cfin_msg[1] = 0; cfin_msg[2] = 0;
+    cfin_msg[3] = (unsigned char)st->hlen;
+    memcpy(cfin_msg + 4, cfin_verify, st->hlen);
+    if (t13_send_hs(st, cfin_msg, 4 + st->hlen) != 0) goto done;
+    t13_transcript_update(st, cfin_msg, 4 + st->hlen);
+
+    /* Switch both directions to the application traffic keys. */
+    t13_key_iv(st->dig, st->hlen, c_ap, st->keylen, st->wkey, st->wiv);
+    t13_key_iv(st->dig, st->hlen, s_ap, st->keylen, st->rkey, st->riv);
+    memcpy(st->wsecret, c_ap, st->hlen);
+    memcpy(st->rsecret, s_ap, st->hlen);
+    st->wseq = 0; st->rseq = 0;
+    st->established = 1;
+
+    {
+        TlsInfo *in = &t->info;
+        snprintf(in->version, sizeof(in->version), "TLS 1.3");
+        snprintf(in->cipher, sizeof(in->cipher), "%s",
+                 st->suite == T13_SUITE_AES128 ? "TLS_AES_128_GCM_SHA256" :
+                 st->suite == T13_SUITE_AES256 ? "TLS_AES_256_GCM_SHA384" :
+                                                 "TLS_CHACHA20_POLY1305_SHA256");
+        in->chain_ok = 1;
+        in->sni = 1;
+        TlsX509 *wrap = &t->xc;
+        if (wrap->cert_len > 0) cert_details(wrap->cert, wrap->cert_len, in);
+        if (wrap->have_dates) {
+            fmt_time(wrap->nb_days, wrap->nb_secs, in->not_before, sizeof(in->not_before));
+            fmt_time(wrap->na_days, wrap->na_secs, in->not_after, sizeof(in->not_after));
+        }
+        if (!in->cn[0] && !in->subject[0])
+            snprintf(in->subject, sizeof(in->subject), "%s", hostname);
+    }
+    rc = 0;
+
+done:
+    memset(client_random, 0, sizeof(client_random));
+    memset(session_id, 0, sizeof(session_id));
+    memset(xpriv, 0, sizeof(xpriv));
+    memset(ppriv, 0, sizeof(ppriv));
+    memset(shared, 0, sizeof(shared));
+    memset(early_secret, 0, sizeof(early_secret));
+    memset(derived, 0, sizeof(derived));
+    memset(derived2, 0, sizeof(derived2));
+    memset(handshake_secret, 0, sizeof(handshake_secret));
+    memset(master, 0, sizeof(master));
+    memset(c_hs, 0, sizeof(c_hs));
+    memset(s_hs, 0, sizeof(s_hs));
+    memset(c_ap, 0, sizeof(c_ap));
+    memset(s_ap, 0, sizeof(s_ap));
+    memset(cfin_key, 0, sizeof(cfin_key));
+    memset(cfin_verify, 0, sizeof(cfin_verify));
+    memset(sfin_key, 0, sizeof(sfin_key));
+    if (rc != 0) {
+        /* Do not send an alert for the deliberate 1.2 fallback; the caller
+         * just reconnects with the TLS 1.2 path. */
+        if (st && st->write_enc && st->err[0] &&
+            strncmp(st->err, "TLS12:", 6) != 0)
+            t13_send_alert(st, 80);
+        snprintf(err, esz, "%s", (st && st->err[0]) ? st->err : "TLS 1.3 handshake failed");
+        t13_state_free(t);
+        return NULL;
+    }
+    return t;
+}
+
+/* ---- established-connection API --------------------------- */
+
+static long t13_read_api(TlsConn *t, void *buf, size_t len, char *err, size_t esz) {
+    Tls13State *st = t->t13;
+    if (!st || t->failed) {
+        snprintf(err, esz, "TLS connection is closed");
+        return -1;
+    }
+    if (len == 0) return 0;
+    if (st->eof) return 0;
+    unsigned char *out = buf;
+    for (;;) {
+        if (st->app_off < st->app_len) {
+            size_t n = st->app_len - st->app_off;
+            if (n > len) n = len;
+            memcpy(out, st->app + st->app_off, n);
+            st->app_off += n;
+            if (st->app_off == st->app_len) { st->app_off = st->app_len = 0; }
+            return (long)n;
+        }
+        if (t13_drain_post_hs(st) != 0) goto fail;
+        if (st->app_off < st->app_len) continue;
+
+        int type;
+        unsigned char *data;
+        size_t dlen;
+        int r = t13_recv_record(st, &type, &data, &dlen);
+        if (r == 1) { st->eof = 1; return 0; }
+        if (r < 0) goto fail;
+        if (type == 22) {
+            if (dlen == 0) continue;
+            if (t13_hs_append(st, data, dlen) != 0) goto fail;
+            if (t13_drain_post_hs(st) != 0) goto fail;
+            continue;
+        }
+        if (type == 23) {
+            if (dlen == 0) continue;
+            if (dlen > sizeof(st->app)) {
+                t13_err(st, "TLS 1.3 application data record is too large");
+                goto fail;
+            }
+            memcpy(st->app, data, dlen);
+            st->app_off = 0;
+            st->app_len = dlen;
+            continue;
+        }
+    }
+fail:
+    snprintf(err, esz, "%s", st->err[0] ? st->err : "TLS 1.3 read failed");
+    t->failed = 1;
+    return -1;
+}
+
+static int t13_write_api(TlsConn *t, const void *buf, size_t len,
+                         char *err, size_t esz) {
+    Tls13State *st = t->t13;
+    if (!st || t->failed) {
+        snprintf(err, esz, "TLS connection is closed");
+        return -1;
+    }
+    const unsigned char *p = buf;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > T13_MAX_FRAG) chunk = T13_MAX_FRAG;
+        if (t13_write_record(st, 23, p + off, chunk) != 0) {
+            snprintf(err, esz, "%s", st->err[0] ? st->err : "TLS 1.3 write failed");
+            t->failed = 1;
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+static void t13_close_api(TlsConn *t) {
+    Tls13State *st = t->t13;
+    if (st && !t->failed && !st->eof) {
+        unsigned char a[2] = { 1, 0 };   /* warning close_notify */
+        char saved[256];
+        memcpy(saved, st->err, sizeof(saved));
+        (void)t13_write_record(st, 21, a, 2);
+        memcpy(st->err, saved, sizeof(saved));
+    }
+    t13_state_free(t);
+}
+
 const TlsInfo *tls_info(const TlsConn *t) { return t ? &t->info : NULL; }
 
 long tls_read(TlsConn *t, void *buf, size_t len, char *err, size_t esz) {
@@ -15371,6 +16939,7 @@ long tls_read(TlsConn *t, void *buf, size_t len, char *err, size_t esz) {
         snprintf(err, esz, "TLS connection is closed");
         return -1;
     }
+    if (t->t13) return t13_read_api(t, buf, len, err, esz);
     if (len == 0) return 0;
     if (len > 0x7FFFFFFF) len = 0x7FFFFFFF;
     int n = br_sslio_read(&t->ioc, buf, len);
@@ -15394,6 +16963,7 @@ int tls_write(TlsConn *t, const void *buf, size_t len, char *err, size_t esz) {
         snprintf(err, esz, "TLS connection is closed");
         return -1;
     }
+    if (t->t13) return t13_write_api(t, buf, len, err, esz);
     if (len == 0) return 0;
     if (br_sslio_write_all(&t->ioc, buf, len) < 0 ||
         br_sslio_flush(&t->ioc) < 0) {
@@ -15409,6 +16979,7 @@ int tls_write(TlsConn *t, const void *buf, size_t len, char *err, size_t esz) {
 
 void tls_close(TlsConn *t) {
     if (!t) return;
+    if (t->t13) { t13_close_api(t); return; }
     if (!t->failed) {
         /* Ask the engine for a close_notify and write out whatever record
          * bytes that produces - and nothing more.

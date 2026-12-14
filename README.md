@@ -42,7 +42,7 @@ in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), the known-issues audit in
 | **Window manager** | Drag, resize, snap to edges, maximise, minimise, Alt+Tab, 60+ keyboard shortcuts with an on-screen reference (`Super+/`) |
 | **Launcher** | Grid of every app, or **type to search** — filters on name then bundle id, `Enter` runs the best match, `:` switches theme |
 | **Apps** | Terminal with a real pty and scrollback, Files, Settings, Monitor, Notes, Calculator (scientific, portrait), Store, System, Clock, Paint, 2048, Life, Mandelbrot (unbounded zoom), Sysmon, Viewer, Documents, Browser |
-| **Browser** | Our own HTTP/1.1 + **TLS 1.2** client and our own HTML/CSS renderer: text, headings, links, images (PNG + JPEG), the CSS box model (margins, padding, borders, backgrounds, centred `max-width` columns, `text-align`, `line-height`), text selection and copy |
+| **Browser** | Our own HTTP/1.1 + **TLS 1.3** (with TLS 1.2 fallback) client and our own HTML/CSS renderer: text, headings, links, images (PNG + JPEG), the CSS box model (margins, padding, borders, backgrounds, centred `max-width` columns, `text-align`, `line-height`), text selection and copy |
 | **Packages** | `pkg` + the Apps Store: index with sizes and SHA-256, **resumable** transfers, size and hash verification before unpacking, install to `/root/apps`, launch without a reboot |
 | **Sandbox** | Every bundle runs as its own process in its own mount/network/IPC/UTS namespace, chrooted, uid-dropped, with all inherited descriptors closed and only the files it needs bound in |
 | **Files** | 75-format registry driving per-type icons, create a file of any format, open-with by type, right-click menus, a **file picker** for open/save |
@@ -150,7 +150,6 @@ Being explicit is cheaper than being trusted less:
 - **Video playback** — works, and is measured: a local 1080p60 H.264 file plays
   at 60.0 fps and a 4K file at its own 23.976 fps (docs/VLC.md has the boot
   transcript). 4K60 is not reached: the converter is CPU-bound.
-- **TLS 1.3** — sites that require it fail with alert 70; our TLS is 1.2.
 - **Full HTML/CSS/JS** — our renderer is a real CSS box engine, not a browser
   engine. Tables and form controls are still missing; a real engine belongs in
   an installable package ([docs/ENGINE.md](docs/ENGINE.md)).

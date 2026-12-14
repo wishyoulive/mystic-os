@@ -370,9 +370,10 @@ listed here is visible in the source tree:
 - **No DRM-protected video.** The player decodes H.264/HEVC/VP9/AV1 through
   libVLC, but there is no Widevine CDM and none can be shipped (proprietary), so
   Netflix/Spotify/Prime refuse. The OS browser plays no video in-page.
-- **The browser has no JavaScript engine.** HTTPS (TLS 1.2 with chain checks),
-  CSS layout and images are implemented; heavy JS sites do not work in it, and it
-  renders no video. That is the honest boundary of `src/client/apps/web.c`.
+- **The browser has no JavaScript engine.** HTTPS (TLS 1.3 with TLS 1.2
+  fallback, chain checks and certificate validation), CSS layout and images are
+  implemented; heavy JS sites do not work in it, and it renders no video. That
+  is the honest boundary of `src/client/apps/web.c`.
 - **Packages are signed, and the key ships with the image.** The repository
   index is Ed25519-signed and checked against `/etc/mystic/repo.pub` before a
   single row is read; every tarball is then checked against the sha256 in that

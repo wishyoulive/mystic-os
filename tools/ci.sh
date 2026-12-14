@@ -32,7 +32,7 @@ for f in tools/*.py; do
 done
 
 step "shell tools parse"
-for f in tools/*.sh image.sh run.sh stage/init; do
+for f in tools/*.sh tools/tests/*.sh image.sh run.sh stage/init; do
     [ -f "$f" ] || continue
     bash -n "$f" || bad "$f has a syntax error"
 done
@@ -90,6 +90,20 @@ run_test "URL resolution"  tools/tests/weburl.c
 
 step "signing self-test"
 "$PY" tools/sign-index.py selftest >/dev/null && echo "  ok" || bad "sign-index selftest"
+
+step "TLS 1.3 client (local openssl s_server)"
+if command -v openssl >/dev/null 2>&1; then
+    tlog=$(mktemp -d)
+    if bash tools/tests/tls13.sh >"$tlog/log" 2>&1; then
+        tail -n 1 "$tlog/log"
+    else
+        cat "$tlog/log"
+        bad "tools/tests/tls13.sh failed"
+    fi
+    rm -rf "$tlog"
+else
+    echo "  (openssl not found: TLS 1.3 host test skipped)"
+fi
 
 echo
 if [ "$fail" = 0 ]; then
