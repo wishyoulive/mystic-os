@@ -1621,6 +1621,15 @@ static void web_fetch(Fetch *f, const WebTransport *tr, Url *u, char *raw) {
 
         url_make(u, f->url, sizeof(f->url));
         f->ok = 1;
+        /* One line per completed fetch: what was fetched and what protected it.
+         * The status bar shows the same facts; the serial log is where a
+         * measurement can be read from without a screenshot. */
+        if (f->tls && f->tls_version[0])
+            fprintf(stderr, "web: %s -> %d %s %s (%ld bytes)\n", f->url, f->status,
+                    f->tls_version, f->tls_cipher, (long)f->body_len);
+        else
+            fprintf(stderr, "web: %s -> %d (%ld bytes)\n", f->url, f->status,
+                    (long)f->body_len);
         return;
     }
 }
@@ -6874,6 +6883,7 @@ static void load_images(Web *w, const WebTransport *tr) {
 static void web_load(Web *w) {
     char addr[WEB_PATH_MAX];
     snprintf(addr, sizeof(addr), "%s", w->pending);
+    fprintf(stderr, "web: load %s\n", addr);
 
     Url u;
     char err[WEB_ERR_MAX];
@@ -6899,6 +6909,8 @@ static void web_load(Web *w) {
     w->truncated = f.truncated;
 
     if (!f.ok) {
+        fprintf(stderr, "web: FAILED %s: %s\n", addr,
+                f.error[0] ? f.error : "(no detail)");
         web_show_failure(w, &f);
         return;
     }
