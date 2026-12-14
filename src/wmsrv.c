@@ -207,7 +207,13 @@ static void sbx_cred_del_pid(int uid, long pid) {
 }
 
 /* ---------------------------------------------------------- the plan */
-#define SBX_STEPS 24
+/* Steps in a sandbox plan. The widest legal manifest (chroot=no + procs=yes +
+ * network=host + audio=yes + a document argument) needs 25; 24 left exactly no
+ * headroom and the overflow was dropped with only a warning, which would have
+ * removed a mandatory step - the fail-closed uid/chroot drop or the verify - from
+ * the tail. 48 is not a budget: overflow now also fails the whole plan (see
+ * SbxPlan.overflow and the check in wms_launch_arg). */
+#define SBX_STEPS 48
 #define SBX_PATH  320
 
 /* where a step runs */
@@ -258,6 +264,7 @@ typedef struct {
     int  stride, maxh;
     unsigned long long buf_bytes, shm_size, tmp_size;
     int  nstep;
+    int  overflow;                   /* a step did not fit: the plan is invalid */
     SbxStep step[SBX_STEPS];
 } SbxPlan;
 
@@ -1999,6 +2006,14 @@ static int wms_launch_arg(const WmApp *app, WmClient *cl, int slot, const char *
                   app->procs, app->net, app->audio, app->no_chroot,
                   screen_w, screen_h, arg);
     plan.reuse = reuse;
+    if (plan.overflow) {
+        /* A step did not fit in the plan. Refuse rather than run an unverified
+         * sandbox: this is the fail-closed half of the buffer check. */
+        launch_failed("%s: sandbox plan overflowed (%d steps) - not launched",
+                      app->id, SBX_STEPS);
+        sbx_cred_del_pid(uid, -1);
+        return -1;
+    }
     if (getenv("MYSTIC_SANDBOX_PRINT") && getenv("MYSTIC_SANDBOX_PRINT")[0])
         sbx_plan_print(&plan, stderr);
 
