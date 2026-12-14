@@ -1,6 +1,9 @@
 # Third-party components
 
-This project's own code is MIT (see LICENSE). The bootable image and the
+This project's own code is MIT (see LICENSE); that licence covers the code in
+`src/`, `stage/`, `tools/` and the documentation. The image also carries the
+components below, with their own licences - nothing in LICENSE grants rights to
+them beyond what those licences allow. The bootable image and the
 packages it installs contain components from elsewhere. This file lists them so
 nobody has to guess what is ours.
 
