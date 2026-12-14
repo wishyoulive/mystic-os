@@ -1161,32 +1161,6 @@ static void surf_size(VlcSurface *s, int *w, int *h) {
     pthread_mutex_unlock(&s->m);
 }
 
-/* The size to lay out and sample: libVLC's visible size when BOTH axes of
- * it fit inside the plane set, otherwise the plane set itself.
- *
- * video_get_size() is the TRACK's size. vmem's setup() receives the format
- * after rotation has been applied, so a 90-degree MP4 reports 1920x1080
- * from get_size while its planes are 1090x1920: one axis is larger than
- * the plane, and the fit-both test rejects the crop. Padding is always an
- * overshoot on the same axes (320x194 planes for a 320x176 picture,
- * 3840x2178 for 3840x2160), so the visible size is used and the padding
- * rows/columns are never sampled. This is the same "does the visible
- * rectangle fit inside the surface" rule src/client/apps/vlcplayer.c uses;
- * an aspect-ratio tolerance was tried here and rejected because the
- * bundled 320x176-in-320x194 clip is a 10% aspect difference, not 2%.
- * Measured with libVLC 3.0.24 on clip176.mp4, a tkhd-rotated MP4 and 4K. */
-static void surf_display_size(VlcSurface *s, int vw, int vh,
-                              int *w, int *h) {
-    int pw, ph;
-    surf_size(s, &pw, &ph);
-    *w = pw;
-    *h = ph;
-    if (vw >= 2 && vh >= 2 && vw <= pw && vh <= ph) {
-        *w = vw;
-        *h = vh;
-    }
-}
-
 /* Convert the newest complete picture into the (dx,dy,dw,dh) rectangle of
  * dst, sampling at destination resolution: for each of the dw*dh window
  * pixels the source pixel is picked by the scale factor and only that
@@ -1372,8 +1346,14 @@ static unsigned surf_blit(VlcSurface *s, uint32_t *dst, int dstride,
     nv12 = s->nv12;
     pthread_mutex_unlock(&s->m);
 
-    if (visw > 0 && visw <= sw) sw = visw;
-    if (vish > 0 && vish <= sh) sh = vish;
+    /* Fit-both, the rule surf_display_size documents: take libVLC's visible
+     * size only when BOTH axes fit inside the plane set. Clamping each axis
+     * independently would crop a rotated video to a square; padding is always
+     * an overshoot on the same axes, so fit-both covers both cases. */
+    if (visw >= 2 && vish >= 2 && visw <= sw && vish <= sh) {
+        sw = visw;
+        sh = vish;
+    }
 
     if (nv12)
         nv12_to_rgb_nearest_stride(yp, up, ypitch, upitch, sw, sh,
