@@ -24,12 +24,10 @@ fi
 DEST=stage/usr/share/mystic/apps/gts6
 mkdir -p "$DEST"
 "$ZIG" cc -target x86_64-linux-musl -Oz -fno-inline -fno-builtin \
-    -fno-ident -fmerge-all-constants \
     -ffunction-sections -fdata-sections -nostdlib -static \
     -fno-stack-protector -fomit-frame-pointer \
     -fno-asynchronous-unwind-tables -fno-unwind-tables \
-    -mllvm -enable-machine-outliner=always \
-    -Isrc -Isrc/client -Wl,--gc-sections -Wl,-s -Wl,--build-id=none \
+    -Isrc -Isrc/client -Wl,--gc-sections -Wl,-s \
     -o "$DEST/bin" src/client/apps/gts6.c
 chmod +x "$DEST/bin"
 [ -f "$DEST/manifest" ] || cat > "$DEST/manifest" <<'M'

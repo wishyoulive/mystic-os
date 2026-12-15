@@ -1,21 +1,45 @@
-/* GRAND THEFT SIMPLE 6 - fixed-point top-down crime game, no libc. */
-typedef unsigned int u32; typedef unsigned short u16; typedef unsigned char u8;
-typedef long long i64; typedef long long F;
-#define ONE 65536L
-#define Q(x) ((F)((x) * 65536.0))
-#define MUL(a,b) (((a) * (b)) >> 16)
-#define SQ(x) (Q((x)*(x)) * ONE)
+/* ============================================================
+ *  GRAND THEFT SIMPLE 6 - a small top-down crime game for Mystic OS.
+ *
+ *  No libc, no SDK: raw syscalls (x86-64) and the window-server
+ *  text protocol from src/ipc.h.  Built with -nostdlib -static
+ *  and measured in bytes (target <= 20 KB).
+ *
+ *  Host build (for fast iteration, no QEMU):
+ *      zig cc -DLR_HOST -O1 -o host.exe src/client/apps/lastrun.c
+ *      ./host.exe <frames> <ppm-prefix>
+ * ============================================================ */
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+typedef long i64;
+
+/* ------------------------------------------------------------
+ *  platform
+ * ------------------------------------------------------------ */
 #ifdef LR_HOST
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 static unsigned char *FB; static int FSTRIDE = 640, FW = 640, FH = 480;
+static double host_ms;
 static unsigned long slen(const char *s) { const char *p = s; while (*p) p++; return (unsigned long)(p - s); }
-static void __attribute__((unused)) s_exit(int c) { exit(c); }
+static void s_exit(int c) { exit(c); }
+#define SQRTF(x) sqrtf(x)
+#define COSF(x) cosf(x)
+#define SINF(x) sinf(x)
+#define FABS(x) ((x) < 0 ? -(x) : (x))
 #else
-static inline long sc(long n, long a, long b, long c, long d, long e, long f) {
-    long r; register long r10 __asm__("r10") = d; register long r8 __asm__("r8") = e; register long r9 __asm__("r9") = f;
-    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+static inline long sc(long n, long a, long b, long c, long d, long e, long f)
+{
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(r)
+        : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory");
     return r;
 }
 static long swrite(int fd, const void *b, long n) { return sc(1, fd, (long)b, n, 0, 0, 0); }
@@ -27,817 +51,1533 @@ static int ssocket(void) { return (int)sc(41, 1, 1, 0, 0, 0, 0); }
 static int sconnect(int fd, const void *a, int len) { return (int)sc(42, fd, (long)a, len, 0, 0, 0); }
 static int sfcntl(int fd, int cmd, long arg) { return (int)sc(72, fd, cmd, arg, 0, 0, 0); }
 static void s_exit(int c) { sc(60, c, 0, 0, 0, 0, 0); for (;;) {} }
-void *memset(void *d, int c, unsigned long n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
-void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d; }
+void *memset(void *d, int c, unsigned long n) {
+    unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d;
+}
+void *memcpy(void *d, const void *s, unsigned long n) {
+    unsigned char *p = d; const unsigned char *q = s; while (n--) *p++ = *q++; return d;
+}
 static unsigned long slen(const char *s) { const char *p = s; while (*p) p++; return (unsigned long)(p - s); }
 static void memmove_(void *d, const void *s, unsigned long n) {
     unsigned char *a = d; const unsigned char *b = s;
-    if (a < b) { while (n--) *a++ = *b++; } else { a += n; b += n; while (n--) *--a = *--b; }
+    if (a < b) { while (n--) *a++ = *b++; }
+    else { a += n; b += n; while (n--) *--a = *--b; }
 }
-static long now_ms(void) { struct { i64 s; long ns; } ts; sc(228, 1, (long)&ts, 0, 0, 0, 0); return ts.s * 1000 + ts.ns / 1000000; }
+static long now_ms(void) {
+    struct { i64 s; long ns; } ts;
+    sc(228, 1, (long)&ts, 0, 0, 0, 0);
+    return ts.s * 1000 + ts.ns / 1000000;
+}
 static unsigned char *FB; static int FSTRIDE = 640, FW = 640, FH = 480;
+static float SQRTF_(float x) { float r; __asm__("sqrtss %1,%0" : "=x"(r) : "x"(x)); return r; }
+#define SQRTF(x) SQRTF_(x)
+#define FABS(x) ((x) < 0 ? -(x) : (x))
 #endif
-static int SIN[256], COS[256];
+
+/* ------------------------------------------------------------
+ *  trig table (no libm)
+ * ------------------------------------------------------------ */
+static float SIN[256], COS[256];
 static void trig_init(void) {
-    F s = 0, c = ONE;
+    float s = 0.0f, c = 1.0f;
+    const float sd = 0.0245412285f, cd = 0.9996988187f;
     for (int i = 0; i < 256; i++) {
-        SIN[i] = (int)s; COS[i] = (int)c;
-        F ns = (s * 65516 + c * 1608) >> 16;
-        c = (c * 65516 - s * 1608) >> 16; s = ns;
+        SIN[i] = s; COS[i] = c;
+        float ns = s * cd + c * sd;
+        c = c * cd - s * sd;
+        s = ns;
     }
 }
-#define SF(a) (SIN[(((int)((a) >> 16)) & 255)])
-#define CF(a) (COS[(((int)((a) >> 16)) & 255)])
-static F isqrt(F v) { double d = (double)v; __asm__("sqrtsd %1,%0" : "=x"(d) : "x"(d)); return (F)d; }
-static int near(F ax, F ay, F bx, F by, F r) { F dx = ax - bx, dy = ay - by; return dx * dx + dy * dy < r * r; }
-static F dist(F ax, F ay, F bx, F by) { F dx = ax - bx, dy = ay - by; return isqrt(dx * dx + dy * dy); }
-static F angh(u32 h) { return (F)(h & 255) << 16; }
-static F rat(F a, F b) { return b ? (a << 16) / b : 0; }
+#ifndef LR_HOST
+#define SINF(a) (SIN[((int)((a) * 40.7436654f)) & 255])
+#define COSF(a) (COS[((int)((a) * 40.7436654f)) & 255])
+#endif
+
+/* ------------------------------------------------------------
+ *  drawing (into the shared RGBA window buffer)
+ * ------------------------------------------------------------ */
 static inline void px(int x, int y, u32 c) {
-    if ((unsigned)x < (unsigned)FW && (unsigned)y < (unsigned)FH) ((u32 *)FB)[y * FSTRIDE + x] = c;
+    if ((unsigned)x < (unsigned)FW && (unsigned)y < (unsigned)FH)
+        ((u32 *)FB)[y * FSTRIDE + x] = c;
 }
 static void rect(int x, int y, int w, int h, u32 c) {
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     int x1 = x + w > FW ? FW : x + w, y1 = y + h > FH ? FH : y + h;
-    for (int yy = y0; yy < y1; yy++) { u32 *p = (u32 *)FB + yy * FSTRIDE + x0; for (int xx = x0; xx < x1; xx++) *p++ = c; }
-}
-static void line(F x0, F y0, F x1, F y1, u32 c) {
-    int a = (int)(x0 >> 16), b = (int)(y0 >> 16), e = (int)(x1 >> 16), f = (int)(y1 >> 16);
-    int dx = e > a ? e - a : a - e, sx = a < e ? 1 : -1;
-    int dy = f > b ? b - f : f - b, sy = b < f ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        px(a, b, c);
-        if (a == e && b == f) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; a += sx; }
-        if (e2 <= dx) { err += dx; b += sy; }
+    for (int yy = y0; yy < y1; yy++) {
+        u32 *p = (u32 *)FB + yy * FSTRIDE + x0;
+        for (int xx = x0; xx < x1; xx++) *p++ = c;
     }
 }
-static void disc(F cx, F cy, F r, u32 c) {
-    int x0 = (int)(cx >> 16), y0 = (int)(cy >> 16), rr = (int)(r >> 16);
-    if (rr < 1) rr = 1;
-    for (int y = -rr; y <= rr; y++) {
-        int w = (int)isqrt((F)rr * rr - (F)y * y);
-        for (int x = -w; x <= w; x++) px(x0 + x, y0 + y, c);
-    }
+static void line(float x0, float y0, float x1, float y1, u32 c) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float n = FABS(dx) > FABS(dy) ? FABS(dx) : FABS(dy);
+    if (n < 1.0f) { px((int)x0, (int)y0, c); return; }
+    float sx = dx / n, sy = dy / n;
+    for (float i = 0; i <= n; i += 1.0f) { px((int)(x0 + i * sx), (int)(y0 + i * sy), c); }
 }
-static void poly(const F *xs, const F *ys, int n, u32 c) {
-    F miny = ys[0], maxy = miny;
-    for (int i = 1; i < n; i++) { if (ys[i] < miny) miny = ys[i]; if (ys[i] > maxy) maxy = ys[i]; }
-    int y0 = (int)(miny >> 16), y1 = (int)(maxy >> 16) + 1;
-    if (y0 < 0) y0 = 0; if (y1 >= FH) y1 = FH - 1;
-    F cx[24];
+static void disc(float cx, float cy, float r, u32 c) {
+    int y0 = (int)(cy - r) - 1, y1 = (int)(cy + r) + 1;
     for (int y = y0; y <= y1; y++) {
-        F sy = ((F)y << 16) + 32768; int k = 0;
+        float dy = y + 0.5f - cy;
+        float dx2 = r * r - dy * dy;
+        if (dx2 < 0) continue;
+        float dx = SQRTF(dx2);
+        int xa = (int)(cx - dx), xb = (int)(cx + dx);
+        for (int x = xa; x <= xb; x++) px(x, y, c);
+    }
+}
+/* scanline polygon fill, additive variant when add != 0 */
+static void poly(const float *xs, const float *ys, int n, u32 c, int add) {
+    float miny = 1e9f, maxy = -1e9f;
+    for (int i = 0; i < n; i++) { if (ys[i] < miny) miny = ys[i]; if (ys[i] > maxy) maxy = ys[i]; }
+    int y0 = (int)miny, y1 = (int)maxy + 1;
+    if (y0 < 0) y0 = 0; if (y1 >= FH) y1 = FH - 1;
+    float cx[24];
+    for (int y = y0; y <= y1; y++) {
+        float sy = y + 0.5f; int k = 0;
         for (int i = 0; i < n; i++) {
-            int j = (i + 1) % n; F ya = ys[i], yb = ys[j];
-            if ((ya <= sy && yb > sy) || (yb <= sy && ya > sy))
+            int j = (i + 1) % n;
+            float ya = ys[i], yb = ys[j];
+            if ((ya <= sy && yb > sy) || (yb <= sy && ya > sy)) {
                 cx[k++] = xs[i] + (sy - ya) * (xs[j] - xs[i]) / (yb - ya);
+            }
         }
         for (int a = 1; a < k; a++) {
-            F t = cx[a]; int b = a - 1;
+            float t = cx[a]; int b = a - 1;
             while (b >= 0 && cx[b] > t) { cx[b + 1] = cx[b]; b--; }
             cx[b + 1] = t;
         }
         for (int a = 0; a + 1 < k; a += 2) {
-            int xa = (int)((cx[a] + 32768) >> 16), xb = (int)(cx[a + 1] >> 16);
+            int xa = (int)(cx[a] + 0.5f), xb = (int)cx[a + 1];
             if (xa < 0) xa = 0; if (xb >= FW) xb = FW - 1;
-            for (int x = xa; x <= xb; x++) ((u32 *)FB)[y * FSTRIDE + x] = c;
+            if (!add) {
+                for (int x = xa; x <= xb; x++) px(x, y, c);
+            } else {
+                for (int x = xa; x <= xb; x++) {
+                    if ((unsigned)x >= (unsigned)FW || (unsigned)y >= (unsigned)FH) continue;
+                    u32 d = ((u32 *)FB)[y * FSTRIDE + x];
+                    int r = (int)((d >> 16) & 255) + (int)((c >> 16) & 255);
+                    int g = (int)((d >> 8) & 255) + (int)((c >> 8) & 255);
+                    int b = (int)(d & 255) + (int)(c & 255);
+                    if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+                    ((u32 *)FB)[y * FSTRIDE + x] = 0xFF000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+                }
+            }
         }
     }
 }
+static void rotrect(float cx, float cy, float w, float h, float ang, u32 c) {
+    float ca = COSF(ang), sa = SINF(ang);
+    float hw = w * 0.5f, hh = h * 0.5f;
+    float xs[4], ys[4];
+    static const float sx[4] = { -1, 1, 1, -1 }, sy[4] = { -1, -1, 1, 1 };
+    for (int i = 0; i < 4; i++) {
+        float lx = sx[i] * hw, ly = sy[i] * hh;
+        xs[i] = cx + lx * ca - ly * sa;
+        ys[i] = cy + lx * sa + ly * ca;
+    }
+    poly(xs, ys, 4, c, 0);
+}
+
+/* 3x5 glyphs (strings in FONTC, 15 bits each in FONTV, top row highest) */
 static const char FONTC[] = " !$%'()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const u16 FONTV[] = {0,9346,15518,21157,9216,10530,8778,1488,20,448,2,4772,31599,11415,25255,29391,23497,31118,14831,29330,31727,31694,1040,25218,11245,27566,14627,27502,31143,31140,14699,23533,29847,4714,23469,18727,24557,24573,31599,27556,31609,27565,14478,29842,23407,23402,23549,23213,23186,29351};
 static void text(int x, int y, const char *s, u32 c, int sc) {
     for (; *s; s++, x += 4 * sc) {
-        char ch = *s;
+        char ch = *s; if (ch >= 'a' && ch <= 'z') ch -= 32;
         int i = 0; while (FONTC[i] && FONTC[i] != ch) i++;
-        if (!FONTC[i]) i = 0;
+        if (!FONTC[i]) { i = 0; }
         u16 v = FONTV[i];
-        for (int r = 0; r < 5; r++) for (int b = 0; b < 3; b++)
-            if (v & (1u << (14 - (r * 3 + b)))) rect(x + b * sc, y + r * sc, sc, sc, c);
+        for (int r = 0; r < 5; r++)
+            for (int b = 0; b < 3; b++)
+                if (v & (1u << (14 - (r * 3 + b)))) rect(x + b * sc, y + r * sc, sc, sc, c);
     }
 }
-static void ntext_(int x, int y, int v, u32 c, int sc) {
-    char b[12]; int n = 0;
-    char t[12]; int m = 0;
-    if (v == 0) t[m++] = '0';
-    while (v > 0) { t[m++] = (char)('0' + v % 10); v /= 10; }
-    for (int i = 0; i < m; i++) b[n++] = t[m - 1 - i];
-    b[n] = 0; text(x, y, b, c, sc);
-}
-static void big_center(const char *s, int y, u32 c, int sc) {
-    text(FW / 2 - (int)slen(s) * 2 * sc, y, s, c, sc);
-}
-#define TS 24
-#define CH 16
-#define WS 256
-#define WB (WS / CH)
-#define HC (Q(128 * TS + 12))
-enum { T_ROAD = 0, T_WALK, T_GRASS, T_FLOOR, T_WATER, T_GLASS, T_WOOD, T_BRICK, T_CONC, T_DOOR, T_RUBBLE, T_FURN, T_TREE, T_ROOF, T_COUNT };
+
+/* ------------------------------------------------------------
+ *  world: tile grid, lazily generated chunks
+ * ------------------------------------------------------------ */
+#define TS 24            /* tile size in pixels */
+#define CH 16            /* chunk size in tiles */
+#define WS 256           /* world size in tiles */
+#define WB (WS / CH)     /* chunks per axis (16) */
+
+enum { T_ROAD = 0, T_WALK, T_GRASS, T_FLOOR, T_WATER, T_GLASS, T_WOOD, T_BRICK,
+       T_CONC, T_DOOR, T_RUBBLE, T_FURN, T_TREE, T_ROOF, T_COUNT };
 enum { M_GLASS = 1, M_WOOD = 4, M_BRICK = 9, M_CONC = 16, M_FURN = 3 };
-static u8 tiles[WS * WS], dmg[WS * WS], gen[WB * WB];
-static const u32 TCOL[T_COUNT] = { 0xFF191A22, 0xFF393A46, 0xFF152E1D, 0xFF20222C, 0xFF10283C, 0xFF2E4E66, 0xFF5A3A22, 0xFF6A3030, 0xFF4A4A52, 0xFF7A5A2A, 0xFF2A2A2E, 0xFF20222C, 0xFF152E1D, 0xFF20222C };
-static const u8 MAT[T_COUNT] = { 0,0,0,0,0,M_GLASS,M_WOOD,M_BRICK,M_CONC,0,0,M_FURN,0,0 };
+
+static u8 tiles[WS * WS];
+static u8 dmg[WS * WS];
+static u8 gen[WB * WB];
+static u8 blk_gone[32 * 32];
+
 static u32 hash2(int a, int b) {
     u32 h = (u32)a * 0x9E3779B1u ^ (u32)b * 0x85EBCA6Bu;
-    h ^= h >> 15; h *= 0x2545F491u; h ^= h >> 13; h *= 0x9E3779B1u; h ^= h >> 16; return h;
+    h ^= h >> 15; h *= 0x2545F491u; h ^= h >> 13; h *= 0x9E3779B1u; h ^= h >> 16;
+    return h;
 }
-static u8 tile_raw(int gx, int gy) { if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return T_WATER; return tiles[gy * WS + gx]; }
-static int solid(int t) { return t >= T_WATER && t <= T_CONC; }
+
+static int g_tx(int gx) { return gx; }
+
+static u8 tile_raw(int gx, int gy) {
+    if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return T_WATER;
+    return tiles[gy * WS + gx];
+}
+static int solid(int t) {
+    return t == T_WATER || t == T_TREE || t == T_FURN ||
+           t == T_GLASS || t == T_WOOD || t == T_BRICK || t == T_CONC;
+}
 static int tile_solid(int gx, int gy) { return solid(tile_raw(gx, gy)); }
-static int is_road(int gx, int gy) { return (((gx + 2) % 10) < 2) || (((gy + 2) % 10) < 2); }
+
+/* building block = 10x10 tiles; roads 2 tiles wide on every 10th column/row
+ * aligned so the island centre (tile 128,128) is an intersection */
+static int is_road(int gx, int gy) {
+    return (((gx + 2) % 10) < 2) || (((gy + 2) % 10) < 2);
+}
+
 static void gen_chunk(int cx, int cy) {
-    for (int j = 0; j < CH; j++) for (int i = 0; i < CH; i++) {
-        int gx = cx * CH + i, gy = cy * CH + j, dx = gx - 128, dy = gy - 128, d2 = dx * dx + dy * dy;
-        u8 t;
-        int lx = (gx + 2) % 10, ly = (gy + 2) % 10;
-        if (d2 > 55 * 55) t = T_WATER;
-        else if (d2 > 50 * 50 || is_road(gx, gy)) t = d2 > 50 * 50 ? T_GRASS : T_ROAD;
-        else if (lx == 2 || lx == 9 || ly == 2 || ly == 9) t = T_WALK;
-        else if ((unsigned)(lx - 3) < 6 && (unsigned)(ly - 3) < 6) {
-            int bx = (gx + 2) / 10, by = (gy + 2) / 10; u32 bh = hash2(bx * 17 + 3, by * 31 + 7);
-            int blx = lx - 3, bly = ly - 3;
-            if (!blx || !bly || blx == 5 || bly == 5) {
-                int side = bh & 3, dp = 1 + (int)((bh >> 4) % 4);
-                int door = side < 2 ? (blx == dp && bly == side * 5) : (bly == dp && blx == (side == 2 ? 0 : 5));
-                if (door) t = T_DOOR;
-                else { u32 m = (bh >> 8) % 10; t = m < 3 ? T_GLASS : m < 5 ? T_WOOD : m < 8 ? T_BRICK : T_CONC; }
-            } else t = T_FLOOR;
-        } else t = T_GRASS;
-        tiles[gy * WS + gx] = t; dmg[gy * WS + gx] = 0;
+    for (int j = 0; j < CH; j++) {
+        for (int i = 0; i < CH; i++) {
+            int gx = cx * CH + i, gy = cy * CH + j;
+            int dx = gx - 128, dy = gy - 128;
+            int d2 = dx * dx + dy * dy;
+            u8 t;
+            if (d2 > 55 * 55) t = T_WATER;
+            else if (d2 > 50 * 50) t = T_GRASS;
+            else if (is_road(gx, gy)) t = T_ROAD;
+            else {
+                int lx = (gx + 2) % 10, ly = (gy + 2) % 10;   /* 2..9 within block */
+                if (lx == 2 || lx == 9 || ly == 2 || ly == 9) t = T_WALK;
+                else if (lx >= 3 && lx <= 8 && ly >= 3 && ly <= 8) {
+                    /* building footprint 6x6 with walls on the ring */
+                    int bx = (gx + 2) / 10, by = (gy + 2) / 10;
+                    u32 bh = hash2(bx * 17 + 3, by * 31 + 7);
+                    int blx = lx - 3, bly = ly - 3;     /* 0..5 inside block */
+                    if (blx == 0 || blx == 5 || bly == 0 || bly == 5) {
+                        /* wall ring; one door tile on a hashed side */
+                        int side = bh & 3;
+                        int doorpos = 1 + ((bh >> 4) % 4);
+                        int isdoor = (side == 0 && bly == 0 && blx == doorpos) ||
+                                     (side == 1 && bly == 5 && blx == doorpos) ||
+                                     (side == 2 && blx == 0 && bly == doorpos) ||
+                                     (side == 3 && blx == 5 && bly == doorpos);
+                        if (isdoor) t = T_DOOR;
+                        else {
+                            u32 m = (bh >> 8) % 10;
+                            t = m < 3 ? T_GLASS : m < 5 ? T_WOOD : m < 8 ? T_BRICK : T_CONC;
+                        }
+                    } else {
+                        /* interior 4x4: floor + furniture */
+                        t = T_FLOOR;
+                        u32 fh = hash2(gx * 7 + 1, gy * 13 + 5) % 16;
+                        if (fh < 2) t = T_FURN;
+                    }
+                } else t = T_GRASS;
+            }
+            tiles[gy * WS + gx] = t;
+            dmg[gy * WS + gx] = 0;
+        }
     }
     gen[cy * WB + cx] = 1;
 }
+
 static void ensure_tile(int gx, int gy) {
     if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return;
-    int cx = gx / CH, cy = gy / CH; if (!gen[cy * WB + cx]) gen_chunk(cx, cy);
+    int cx = gx / CH, cy = gy / CH;
+    if (!gen[cy * WB + cx]) gen_chunk(cx, cy);
 }
 static u8 tile_at(int gx, int gy) {
     if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return T_WATER;
-    ensure_tile(gx, gy); return tiles[gy * WS + gx];
+    ensure_tile(gx, gy);
+    return tiles[gy * WS + gx];
 }
-static int txy(F p) { return (int)((p >> 16) / TS); }
-static u8 key_down[128], key_hit[128];
+
+/* ------------------------------------------------------------
+ *  input + events
+ * ------------------------------------------------------------ */
+static u8 key_down[128];
+static u8 key_hit[128];
+static int mouse_x, mouse_y, mouse_btn;
+
+/* ------------------------------------------------------------
+ *  the car: arcade physics + soft-body shell
+ * ------------------------------------------------------------ */
 #define NCARS 16
 #define NP 12
 typedef struct {
-    F x, y, ang, vx, vy, steer;
-    F px[NP], py[NP], ox[NP], oy[NP], rx[NP], ry[NP];
-    F w, l, hp; u8 kind, col, flags, state; F t1;
+    float x, y, ang, vx, vy, steer;
+    float px[NP], py[NP], ox[NP], oy[NP];
+    float rx[NP], ry[NP];
+    float w, l, hp;
+    u8 kind, col, flags, state;
+    float t1;      /* cop fire cooldown */
 } Car;
+
 static Car cars[NCARS];
-static F camx, camy; static int player_ci = -1;
-static const u8 PROF[5][6] = {
-    { 141, 235, 255, 255, 241, 159 }, { 184, 243, 255, 255, 243, 200 },
-    { 235, 255, 255, 255, 255, 225 }, { 184, 243, 255, 255, 243, 200 },
-    { 243, 255, 255, 255, 255, 230 }
+static float camx, camy;
+static int player_ci = -1;   /* car index or -1 (on foot) */
+
+static const float CARPROF[5][6] = {
+    { 0.55f, 0.92f, 1.00f, 1.00f, 0.94f, 0.62f },   /* coupe */
+    { 0.72f, 0.95f, 1.00f, 1.00f, 0.95f, 0.78f },   /* sedan */
+    { 0.92f, 1.00f, 1.00f, 1.00f, 1.00f, 0.88f },   /* van */
+    { 0.72f, 0.95f, 1.00f, 1.00f, 0.95f, 0.78f },   /* police */
+    { 0.95f, 1.00f, 1.00f, 1.00f, 1.00f, 0.90f },   /* swat */
 };
-static const u8 DIM[5][2] = { {30,14},{30,14},{34,16},{30,14},{36,17} };
-static const u32 CARCOL[8] = { 0xFF2A7FA8, 0xFF3A9F6A, 0xFFC8A03C, 0xFF9A3A9A, 0xFFD04A3A, 0xFF4A6AA8, 0xFF7A8A2A, 0xFFB8B8C8 };
-static void car_place(Car *c, F x, F y, F ang) {
+static const float CARDIM[5][2] = { {30,14}, {30,14}, {34,16}, {30,14}, {36,17} };
+static const u32 CARCOL[8] = { 0xFF2A7FA8, 0xFF3A9F6A, 0xFFC8A03C, 0xFF9A3A9A,
+                               0xFFD04A3A, 0xFF4A6AA8, 0xFF7A8A2A, 0xFFB8B8C8 };
+static const u32 POLICE_COL = 0xFFE8E8F0;
+
+static void car_place(Car *c, float x, float y, float ang) {
     c->x = x; c->y = y; c->ang = ang; c->vx = c->vy = 0; c->steer = 0;
-    F l = c->l, w = c->w, ca = CF(ang), sa = SF(ang);
+    float l = c->l, w = c->w;
     for (int i = 0; i < NP; i++) {
         int st = i < 6 ? i : 11 - i;
-        F lx = -l / 2 + l * st / 5;
-        F ly = (i < 6 ? -1 : 1) * ((w * PROF[c->kind][st]) >> 9);
+        float lx = -l * 0.5f + l * (float)st / 5.0f;
+        float ly = (i < 6 ? -1.0f : 1.0f) * w * 0.5f * CARPROF[c->kind][st];
         c->rx[i] = lx; c->ry[i] = ly;
-        c->px[i] = x + MUL(lx, ca) - MUL(ly, sa);
-        c->py[i] = y + MUL(lx, sa) + MUL(ly, ca);
+        float ca = COSF(ang), sa = SINF(ang);
+        c->px[i] = x + lx * ca - ly * sa;
+        c->py[i] = y + lx * sa + ly * ca;
         c->ox[i] = c->px[i]; c->oy[i] = c->py[i];
     }
 }
-static void car_spawn(int i, u8 kind, F x, F y, F ang, u8 flags) {
-    Car *c = &cars[i]; memset(c, 0, sizeof *c);
+
+static void car_spawn(int i, u8 kind, float x, float y, float ang, u8 flags) {
+    Car *c = &cars[i];
+    memset(c, 0, sizeof *c);
     c->kind = kind; c->flags = flags; c->state = 1;
-    c->l = (F)DIM[kind][0] << 16; c->w = (F)DIM[kind][1] << 16; c->hp = Q(10);
-    c->col = (u8)(hash2((int)(x >> 16), (int)(y >> 16)) % 8);
+    c->l = CARDIM[kind][0]; c->w = CARDIM[kind][1];
+    c->hp = 10;
+    c->col = (u8)(hash2((int)x, (int)y) % 8);
     car_place(c, x, y, ang);
 }
-static void car_soft_step(Car *c, int k) {
-    F ca = CF(c->ang), sa = SF(c->ang);
+
+static void car_soft_step(Car *c, float k) {
+    float ca = COSF(c->ang), sa = SINF(c->ang);
     for (int i = 0; i < NP; i++) {
-        F tx = c->x + MUL(c->rx[i], ca) - MUL(c->ry[i], sa);
-        F ty = c->y + MUL(c->rx[i], sa) + MUL(c->ry[i], ca);
-        F vx = ((c->px[i] - c->ox[i]) * 205) >> 8;
-        F vy = ((c->py[i] - c->oy[i]) * 205) >> 8;
+        float tx = c->x + c->rx[i] * ca - c->ry[i] * sa;
+        float ty = c->y + c->rx[i] * sa + c->ry[i] * ca;
+        float vx = (c->px[i] - c->ox[i]) * 0.80f;
+        float vy = (c->py[i] - c->oy[i]) * 0.80f;
         c->ox[i] = c->px[i]; c->oy[i] = c->py[i];
-        c->px[i] += vx + (((tx - c->px[i]) * k) >> 8);
-        c->py[i] += vy + (((ty - c->py[i]) * k) >> 8);
+        c->px[i] += vx + (tx - c->px[i]) * k;
+        c->py[i] += vy + (ty - c->py[i]) * k;
     }
 }
-static void car_dent(Car *c, F wx, F wy, F s) {
-    F ca = CF(c->ang), sa = SF(c->ang);
+
+/* dent the shell at world point (wx,wy) with strength s: pull rest points near
+ * the impact inward so the body stays deformed */
+static void car_dent(Car *c, float wx, float wy, float s) {
+    float ca = COSF(c->ang), sa = SINF(c->ang);
     for (int i = 0; i < NP; i++) {
-        F dx = c->px[i] - wx, dy = c->py[i] - wy;
-        if (dx * dx + dy * dy < SQ(26)) {
-            c->ox[i] -= MUL(dx, s); c->oy[i] -= MUL(dy, s);
-            F lx = MUL(c->px[i] - c->x, ca) + MUL(c->py[i] - c->y, sa);
-            F ly = -MUL(c->px[i] - c->x, sa) + MUL(c->py[i] - c->y, ca);
-            c->rx[i] += ((lx - c->rx[i]) * 154) >> 8;
-            c->ry[i] += ((ly - c->ry[i]) * 154) >> 8;
+        float dx = c->px[i] - wx, dy = c->py[i] - wy;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < 26 * 26) {
+            c->ox[i] -= dx * s;   /* impulse outward shake */
+            c->oy[i] -= dy * s;
+            /* plastic: write current world pos back as rest local */
+            float lx = (c->px[i] - c->x) * ca + (c->py[i] - c->y) * sa;
+            float ly = -(c->px[i] - c->x) * sa + (c->py[i] - c->y) * ca;
+            c->rx[i] += (lx - c->rx[i]) * 0.6f;
+            c->ry[i] += (ly - c->ry[i]) * 0.6f;
         }
     }
 }
-static void hurt_tile(int gx, int gy, int d) {
+
+/* ------------------------------------------------------------
+ *  tile damage / collision for the car
+ * ------------------------------------------------------------ */
+static void hurt_tile(int gx, int gy, float dmgv) {
     if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return;
-    int idx = gy * WS + gx; u8 lim = MAT[tiles[idx]];
+    u8 t = tiles[gy * WS + gx];
+    float lim = t == T_GLASS ? M_GLASS : t == T_WOOD ? M_WOOD :
+                t == T_BRICK ? M_BRICK : t == T_CONC ? M_CONC : t == T_FURN ? M_FURN : 0;
     if (!lim) return;
-    int nv = dmg[idx] + d;
-    if (nv >= lim) { tiles[idx] = T_RUBBLE; dmg[idx] = 0; } else dmg[idx] = (u8)nv;
+    dmg[gy * WS + gx] = (u8)(dmg[gy * WS + gx] + dmgv);
+    if (dmg[gy * WS + gx] >= lim) {
+        tiles[gy * WS + gx] = T_RUBBLE;
+        dmg[gy * WS + gx] = 0;
+    }
 }
+
 static void car_collide_tiles(Car *c) {
+    float ca = COSF(c->ang), sa = SINF(c->ang);
     for (int i = 0; i < NP; i++) {
-        int gx = txy(c->px[i]), gy = txy(c->py[i]);
-        if (!solid(tile_at(gx, gy))) continue;
-        F x0 = (F)gx * TS << 16, y0 = (F)gy * TS << 16, px_ = c->px[i], py_ = c->py[i];
-        F dl = px_ - x0, dr = x0 + Q(TS) - px_, du = py_ - y0, dd = y0 + Q(TS) - py_;
-        int nx = 0, ny = 0; F m;
-        if (dl < dr) { m = dl; nx = -1; } else { m = dr; nx = 1; }
-        if (du < m) { m = du; ny = -1; nx = 0; } else if (dd < m) { m = dd; ny = 1; nx = 0; }
-        c->x += nx * ((m + 32768) >> 1); c->y += ny * ((m + 32768) >> 1);
-        F vn = nx ? nx * c->vx : ny * c->vy;
+        int gx = (int)(c->px[i] / TS), gy = (int)(c->py[i] / TS);
+        u8 t = tile_at(gx, gy);
+        if (!solid(t)) continue;
+        float tx0 = gx * TS, ty0 = gy * TS, tx1 = tx0 + TS, ty1 = ty0 + TS;
+        float px_ = c->px[i], py_ = c->py[i];
+        /* nearest edge to push out */
+        float dl = px_ - tx0, dr = tx1 - px_, du = py_ - ty0, dd = ty1 - py_;
+        float m = dl; int dir = 0;
+        if (dr < m) { m = dr; dir = 1; }
+        if (du < m) { m = du; dir = 2; }
+        if (dd < m) { m = dd; dir = 3; }
+        float nx = 0, ny = 0;
+        if (dir == 0) nx = -1; else if (dir == 1) nx = 1; else if (dir == 2) ny = -1; else ny = 1;
+        c->x += nx * (m + 0.5f) * 0.5f;
+        c->y += ny * (m + 0.5f) * 0.5f;
+        float vn = c->vx * nx + c->vy * ny;
         if (vn < 0) {
-            F imp = -vn;
-            c->vx -= nx * vn * 12 / 10; c->vy -= ny * vn * 12 / 10;
-            if (imp > Q(40)) {
-                F ip = imp >> 16;
-                hurt_tile(gx, gy, (int)(ip * 3 / 100));
-                car_dent(c, px_, py_, ip * 131);
-                c->x -= nx * ip * 131; c->y -= ny * ip * 131;
+            float imp = -vn;
+            c->vx -= nx * vn * 1.2f;
+            c->vy -= ny * vn * 1.2f;
+            if (imp > 40) {
+                hurt_tile(gx, gy, imp * 0.03f);
+                car_dent(c, px_, py_, imp * 0.002f);
+                c->hp -= imp * 0.008f;
+                c->x -= nx * imp * 0.002f;
+                c->y -= ny * imp * 0.002f;
             }
         }
-        car_soft_step(c, 128);
+        car_soft_step(c, 0.5f);
         break;
     }
 }
-static void car_update(Car *c, F dt, F thr, F steer, int hand) {
-    F ca = CF(c->ang), sa = SF(c->ang);
-    F vf = MUL(c->vx, ca) + MUL(c->vy, sa), vl = -MUL(c->vx, sa) + MUL(c->vy, ca);
-    F accel = c->kind == 2 ? Q(300) : c->kind == 4 ? Q(260) : Q(380);
-    F vmax = c->kind == 2 ? Q(430) : c->kind == 4 ? Q(380) : Q(520);
-    if (thr > 0) vf += MUL(accel, MUL(thr, dt));
-    else if (thr < 0) {
-        if (vf > Q(10)) vf -= dt * 700;
-        else vf -= MUL(accel, dt) / 2;
-        F lim = -vmax * 4 / 10; if (vf < lim) vf = lim;
+
+/* ------------------------------------------------------------
+ *  car update: drift arcade physics
+ * ------------------------------------------------------------ */
+static int car_is_player(const Car *c) { return (c->flags & 1) != 0; }
+
+static void car_update(Car *c, float dt, float throttle, float steer_in, float hand) {
+    float ca = COSF(c->ang), sa = SINF(c->ang);
+    float vf = c->vx * ca + c->vy * sa;            /* forward speed */
+    float vl = -c->vx * sa + c->vy * ca;           /* lateral speed */
+    float accel = 380.0f, vmax = 520.0f;
+    if (c->kind == 2) { accel = 300; vmax = 430; }
+    if (c->kind == 4) { accel = 260; vmax = 380; }
+    if (throttle > 0) vf += accel * throttle * dt;
+    else if (throttle < 0) {
+        if (vf > 10) vf -= 700 * dt;
+        else vf -= accel * 0.5f * dt;
+        if (vf < -vmax * 0.4f) vf = -vmax * 0.4f;
     }
     if (vf > vmax) vf = vmax;
-    vf -= MUL(vf, dt) * 6 / 10;
-    F sp = vf < 0 ? -vf : vf;
-    F turn = steer * 98 * dt >> 16;
-    turn = turn * sp / (sp + Q(160));
+    /* drag */
+    vf *= (1.0f - 0.6f * dt);
+    /* steering turns the body; turn rate grows with speed but not linearly */
+    float sp = FABS(vf);
+    float turn = steer_in * (sp / (sp + 160.0f)) * 2.4f * dt;
     if (vf < 0) turn = -turn;
     c->ang += turn;
-    ca = CF(c->ang); sa = SF(c->ang);
-    F grip = hand ? 9 : 55;
-    vl -= (vl * dt >> 16) * grip / 10;
-    c->vx = MUL(ca, vf) - MUL(sa, vl);
-    c->vy = MUL(sa, vf) + MUL(ca, vl);
-    c->x += MUL(c->vx, dt); c->y += MUL(c->vy, dt);
-    c->steer = steer;
+    /* regenerate forward/right axes after turn, re-project velocity */
+    ca = COSF(c->ang); sa = SINF(c->ang);
+    /* lateral friction: grip loses when handbrake; drift keeps vl */
+    float grip = hand ? 0.9f : 5.5f;
+    vl *= (1.0f - grip * dt);
+    c->vx = ca * vf - sa * vl;
+    c->vy = sa * vf + ca * vl;
+    c->x += c->vx * dt;
+    c->y += c->vy * dt;
+    c->steer = steer_in;
 }
+
+/* ------------------------------------------------------------
+ *  draw
+ * ------------------------------------------------------------ */
 static void draw_car(Car *c) {
-    F xs[NP], ys[NP];
+    float xs[NP], ys[NP];
     for (int i = 0; i < NP; i++) { xs[i] = c->px[i] - camx; ys[i] = c->py[i] - camy; }
-    disc(c->x - camx, c->y - camy, c->l / 2, 0xFF0A0C12);
-    u32 col = c->kind == 3 ? 0xFFE8E8F0 : CARCOL[c->col & 7];
-    if (c->hp < Q(4)) col = 0xFF6A6A70;
-    poly(xs, ys, NP, col);
-    if (c->kind == 3) disc(c->x - camx, c->y - camy, Q(4), 0xFF203048);
+    /* shadow */
+    for (int i = 0; i < NP; i++) { xs[i] += 4; ys[i] += 6; }
+    poly(xs, ys, NP, 0xFF0A0C12, 0);
+    for (int i = 0; i < NP; i++) { xs[i] -= 4; ys[i] -= 6; }
+    u32 col = (c->kind == 3) ? POLICE_COL : CARCOL[c->col & 7];
+    if (c->hp < 4) col = 0xFF6A6A70;
+    poly(xs, ys, NP, col, 0);
+    /* cabin: points 2,3 (left) and 9,8 (right) pulled toward centre */
+    float cx[4], cy[4];
+    float mx = (xs[0] + xs[6]) * 0.5f, my = (ys[0] + ys[6]) * 0.5f;
+    int idx[4] = { 2, 3, 8, 9 };
+    for (int k = 0; k < 4; k++) {
+        cx[k] = xs[idx[k]] + (mx - xs[idx[k]]) * 0.18f;
+        cy[k] = ys[idx[k]] + (my - ys[idx[k]]) * 0.18f;
+    }
+    poly(cx, cy, 4, (c->kind == 3) ? 0xFF203048 : 0xFF1A2633, 0);
+    /* headlights + tail lights */
+    float ca = COSF(c->ang), sa = SINF(c->ang);
+    float fx = c->x + ca * c->l * 0.5f, fy = c->y + sa * c->l * 0.5f;
+    float rx = c->x - ca * c->l * 0.5f, ry = c->y - sa * c->l * 0.5f;
+    float wx = -sa * c->w * 0.28f, wy = ca * c->w * 0.28f;
+    disc(fx - camx + wx, fy - camy + wy, 1.6f, 0xFFFFF2A8);
+    disc(fx - camx - wx, fy - camy - wy, 1.6f, 0xFFFFF2A8);
+    disc(rx - camx + wx, ry - camy + wy, 1.4f, 0xFFFF3A30);
+    disc(rx - camx - wx, ry - camy - wy, 1.4f, 0xFFFF3A30);
+    /* wheels */
+    float wxx = -sa * c->w * 0.5f, wyy = ca * c->w * 0.5f;
+    rotrect(c->x - camx + ca * c->l * 0.28f + wxx, c->y - camy + sa * c->l * 0.28f + wyy, 6, 3, c->ang + c->steer * 0.5f, 0xFF0A0A0E);
+    rotrect(c->x - camx + ca * c->l * 0.28f - wxx, c->y - camy + sa * c->l * 0.28f - wyy, 6, 3, c->ang + c->steer * 0.5f, 0xFF0A0A0E);
+    rotrect(c->x - camx - ca * c->l * 0.28f + wxx, c->y - camy - sa * c->l * 0.28f + wyy, 6, 3, c->ang, 0xFF0A0A0E);
+    rotrect(c->x - camx - ca * c->l * 0.28f - wxx, c->y - camy - sa * c->l * 0.28f - wyy, 6, 3, c->ang, 0xFF0A0A0E);
+    /* police lightbar */
+    if (c->kind == 3) {
+        float bx = c->x - camx, by = c->y - camy;
+        rotrect(bx, by, 7, 10, c->ang, 0xFF202030);
+    }
 }
-static int T_MS;
-typedef struct { F x, y, t; } Strike;
-typedef struct { F x, y; u8 type, on; } Pick;
-typedef struct { F x, y, vx, vy, life; } Rocket;
-static struct { Rocket rockets[8]; Strike strikes[8]; Pick picks[16]; } fx;
-#define rockets fx.rockets
-#define booms fx.booms
-#define strikes fx.strikes
-#define picks fx.picks
-static F shake;
+
+static int T_MS;    /* game time ms */
+static int dbg_t = 1;
+
+/* ------------------------------------------------------------
+ *  particles, explosions, rockets, tracers
+ * ------------------------------------------------------------ */
+typedef struct { float x, y, vx, vy, life; u32 col; } Part;
+static Part parts[96];
+typedef struct { float x0, y0, x1, y1, life; } Tracer;
+static Tracer trs[12];
+typedef struct { float x, y, vx, vy, life; int own; } Rocket;
+static Rocket rockets[8];
+typedef struct { float x, y, t, r; } Boom;
+static Boom booms[8];
+typedef struct { float x, y, t; } Strike;
+static Strike strikes[8];
+static float shake;
+
+static void part_add(float x, float y, float vx, float vy, float life, u32 col) {
+    for (int i = 0; i < 96; i++)
+        if (parts[i].life <= 0) {
+            parts[i].x = x; parts[i].y = y; parts[i].vx = vx; parts[i].vy = vy;
+            parts[i].life = life; parts[i].col = col; return;
+        }
+}
+static void tracer_add(float x0, float y0, float x1, float y1) {
+    for (int i = 0; i < 12; i++)
+        if (trs[i].life <= 0) { trs[i].x0 = x0; trs[i].y0 = y0; trs[i].x1 = x1; trs[i].y1 = y1; trs[i].life = 0.08f; return; }
+}
+static void part_burst(float x, float y, int n, u32 col, float spd) {
+    for (int i = 0; i < n; i++) {
+        float a = (float)(hash2((int)x + i * 7, (int)y + i * 13) & 255) * 0.02454f;
+        part_add(x, y, COSF(a) * spd, SINF(a) * spd, 0.35f + (i & 7) * 0.05f, col);
+    }
+}
+
+/* ------------------------------------------------------------
+ *  peds: walkers that become ragdolls when hit
+ * ------------------------------------------------------------ */
 #define NPED 20
-typedef struct { F x, y, vx, vy, ang; u8 alive; u32 col; F px[4], py[4], ox[4], oy[4]; } Ped;
+typedef struct { float x, y, vx, vy, ang; u8 alive; u32 col;
+                 float px[4], py[4], ox[4], oy[4]; } Ped;
 static Ped peds[NPED];
-static const u8 LNK[4][2] = { {0,1},{0,2},{1,3},{2,3} };
-static void ped_ragdoll(Ped *p, F ix, F iy) {
-    if (!p->alive) return; p->alive = 0;
+
+static void ped_ragdoll(Ped *p, float ix, float iy) {
+    if (!p->alive) return;
+    p->alive = 0;
     for (int i = 0; i < 4; i++) {
-        F lx = (i == 0 ? 5 : i == 3 ? -5 : 0) << 16, ly = ((i & 1) ? 3 : -3) << 16;
-        p->px[i] = p->x + lx; p->py[i] = p->y + ly;
-        F dx = p->px[i] - p->x, dy = p->py[i] - p->y;
-        p->ox[i] = p->px[i] - MUL(ix + dx * 8, Q(0.016));
-        p->oy[i] = p->py[i] - MUL(iy + dy * 8, Q(0.016));
+        float dx = p->px[i] - p->x, dy = p->py[i] - p->y;
+        p->ox[i] = p->px[i] - (ix + dx * 8.0f) * 0.016f;
+        p->oy[i] = p->py[i] - (iy + dy * 8.0f) * 0.016f;
     }
 }
-static void ped_spawn(Ped *p, F x, F y) {
-    p->x = x; p->y = y; p->alive = 1; p->vx = 0; p->vy = 0;
-    p->ang = angh(hash2((int)(x >> 16), (int)(y >> 16)));
-    p->col = (hash2((int)(x >> 16) + 5, (int)(y >> 16) + 9) & 1) ? 0xFFC87A5A : 0xFF7A9AC8;
+static void ped_spawn(Ped *p, float x, float y) {
+    p->x = x; p->y = y; p->alive = 1;
+    p->vx = 0; p->vy = 0; p->ang = (float)(hash2((int)x, (int)y) & 255) * 0.02454f;
+    p->col = (hash2((int)x + 5, (int)y + 9) & 1) ? 0xFFC87A5A : 0xFF7A9AC8;
 }
-static void ped_step(Ped *p, F dt) {
+static void ped_step(Ped *p, float dt) {
     if (p->alive) {
-        p->vx = MUL(CF(p->ang), Q(26)); p->vy = MUL(SF(p->ang), Q(26));
-        F nx = p->x + MUL(p->vx, dt), ny = p->y + MUL(p->vy, dt);
-        if (tile_solid(txy(nx), txy(p->y)) || tile_solid(txy(p->x), txy(ny))) p->ang += Q(1.7);
+        /* wander slowly */
+        p->ang += ((float)(hash2((int)(p->x * 0.01f), T_MS >> 9) & 7) - 3.5f) * dt * 0.4f;
+        p->vx = COSF(p->ang) * 26.0f; p->vy = SINF(p->ang) * 26.0f;
+        float nx = p->x + p->vx * dt, ny = p->y + p->vy * dt;
+        if (tile_solid((int)(nx / TS), (int)(p->y / TS))) p->ang += 1.7f;
+        else if (tile_solid((int)(p->x / TS), (int)(ny / TS))) p->ang += 1.7f;
         else { p->x = nx; p->y = ny; }
-    } else {
+        float ca = COSF(p->ang), sa = SINF(p->ang);
         for (int i = 0; i < 4; i++) {
-            F vx = ((p->px[i] - p->ox[i]) * 220) >> 8, vy = ((p->py[i] - p->oy[i]) * 220) >> 8;
-            p->ox[i] = p->px[i]; p->oy[i] = p->py[i]; p->px[i] += vx; p->py[i] += vy;
+            float lx = (i == 0 ? 5 : i == 3 ? -5 : 0), ly = (i & 1) ? 3 : -3;
+            p->px[i] = p->x + lx * ca - ly * sa; p->py[i] = p->y + lx * sa + ly * ca;
+            p->ox[i] = p->px[i]; p->oy[i] = p->py[i];
         }
+    } else {
+        /* ragdoll: verlet with ground friction, linked pairs */
+        for (int i = 0; i < 4; i++) {
+            float vx = (p->px[i] - p->ox[i]) * 0.86f, vy = (p->py[i] - p->oy[i]) * 0.86f;
+            p->ox[i] = p->px[i]; p->oy[i] = p->py[i];
+            p->px[i] += vx; p->py[i] += vy;
+        }
+        /* links: 0-1, 0-2, 1-3, 2-3 */
+        static const u8 lnk[4][2] = { {0,1},{0,2},{1,3},{2,3} };
         for (int k = 0; k < 4; k++) {
-            int a = LNK[k][0], b = LNK[k][1];
-            F dx = p->px[b] - p->px[a], dy = p->py[b] - p->py[a];
-            F d = isqrt(dx * dx + dy * dy); if (d < Q(0.01)) continue;
-            F f = rat(d - Q(5), d) / 2;
-            p->px[a] += MUL(dx, f); p->py[a] += MUL(dy, f);
-            p->px[b] -= MUL(dx, f); p->py[b] -= MUL(dy, f);
+            int a = lnk[k][0], b = lnk[k][1];
+            float dx = p->px[b] - p->px[a], dy = p->py[b] - p->py[a];
+            float d = SQRTF(dx * dx + dy * dy); if (d < 0.01f) continue;
+            float f = (d - 5.0f) / d * 0.5f;
+            p->px[a] += dx * f; p->py[a] += dy * f;
+            p->px[b] -= dx * f; p->py[b] -= dy * f;
         }
-        p->x = (p->px[0] + p->px[1] + p->px[2] + p->px[3]) / 4;
-        p->y = (p->py[0] + p->py[1] + p->py[2] + p->py[3]) / 4;
+        for (int i = 0; i < 4; i++) {
+            int gx = (int)(p->px[i] / TS), gy = (int)(p->py[i] / TS);
+            if (tile_solid(gx, gy)) { p->px[i] = p->x; p->py[i] = p->y; }
+        }
+        p->x = (p->px[0] + p->px[1] + p->px[2] + p->px[3]) * 0.25f;
+        p->y = (p->py[0] + p->py[1] + p->py[2] + p->py[3]) * 0.25f;
     }
 }
-static int state; static F state_t;
-static int mission, mphase; static F radio_t; static const char *radio_msg;
-static F m1x, m1y;
-static int onfoot; static F ppx, ppy, pang, php;
-static int weapon, ammo2, ammo3; static F fire_cd, heat, cool, spawn_t, jet_t;
-static F heli_x[1], heli_y[1];
-static F jetx, jety, jetvx, jetvy; static int jetstate; static int heli_lit;
-static F mech_x, mech_y, mech_fire; static int mech_state, mech_hp;
-static int cash;
-static void msg(const char *m) { radio_msg = m; radio_t = Q(7); }
-static F plx(void) { return onfoot ? ppx : (player_ci >= 0 ? cars[player_ci].x : 0); }
-static F ply(void) { return onfoot ? ppy : (player_ci >= 0 ? cars[player_ci].y : 0); }
-static int stars(void) { int s = (int)(heat >> 16); return s < 0 ? 0 : s > 6 ? 6 : s; }
-static void car_hurt(Car *c, F d);
-static void explode(F x, F y, F r) {
-    shake = Q(9);
-    for (int i = 0; i < NCARS; i++) if (cars[i].state && near(cars[i].x, cars[i].y, x, y, r + Q(20))) car_hurt(&cars[i], Q(7));
-    for (int i = 0; i < NPED; i++) if (peds[i].alive && near(peds[i].x, peds[i].y, x, y, r))
-        ped_ragdoll(&peds[i], (peds[i].x - x) * 30, (peds[i].y - y) * 30);
-    if (tile_solid(txy(x), txy(y))) hurt_tile(txy(x), txy(y), 6);
-    if (onfoot && state == 1 && near(ppx, ppy, x, y, r)) { php -= Q(40); shake = Q(14); }
+
+/* ------------------------------------------------------------
+ *  game state, player on foot, weapons, wanted
+ * ------------------------------------------------------------ */
+static int state;          /* 0 title 1 play 2 wasted 3 busted 4 win 5 paused */
+static float state_t;
+static int mission, mphase;
+static float mtimer, radio_t;
+static const char *radio_msg;
+static float m1x, m1y, m2x, m2y;   /* mission markers (world px) */
+
+static int onfoot;                    /* 1 = player on foot */
+static float ppx, ppy, pvx, pvy, pang;
+static float php, parmor;             /* player health/armour on foot */
+static int weapon;                    /* 0 fist 1 pistol 2 shotgun 3 rpg */
+static int ammo2, ammo3;
+static float fire_cd;
+static float heat;                    /* wanted meter 0..6 */
+static float cool;                    /* seconds unseen */
+static float spawn_t;                 /* cop respawn timer */
+static float jet_t;
+static float php_car;                 /* player car hp tracked separately? */
+
+static void msg(const char *m) { radio_msg = m; radio_t = 7.0f; }
+
+static void car_hurt(Car *c, float d);
+static void explode(float x, float y, float r);
+
+static void explode(float x, float y, float r) {
+    for (int i = 0; i < 8; i++) if (booms[i].t <= 0) { booms[i].x = x; booms[i].y = y; booms[i].t = 0.35f; booms[i].r = r; break; }
+    part_burst(x, y, 14, 0xFFFFA030, 220.0f);
+    part_burst(x, y, 8, 0xFF404040, 120.0f);
+    shake = 9.0f;
+    for (int i = 0; i < NCARS; i++) {
+        Car *c = &cars[i];
+        if (!c->state) continue;
+        float dx = c->x - x, dy = c->y - y;
+        if (dx * dx + dy * dy < (r + 20) * (r + 20)) car_hurt(c, 7.0f);
+    }
+    for (int i = 0; i < NPED; i++)
+        if (peds[i].alive) {
+            float dx = peds[i].x - x, dy = peds[i].y - y;
+            if (dx * dx + dy * dy < r * r) ped_ragdoll(&peds[i], dx * 30.0f, dy * 30.0f);
+        }
+    /* break walls in radius */
+    int tr = (int)(r / TS) + 1;
+    int gx0 = (int)(x / TS), gy0 = (int)(y / TS);
+    for (int gy = gy0 - tr; gy <= gy0 + tr; gy++)
+        for (int gx = gx0 - tr; gx <= gx0 + tr; gx++)
+            if (tile_solid(gx, gy)) hurt_tile(gx, gy, 6.0f);
+    /* player on foot in radius */
+    if (onfoot) {
+        float dx = ppx - x, dy = ppy - y;
+        if (dx * dx + dy * dy < r * r && state == 1) { php -= 40.0f; shake = 14.0f; }
+    }
 }
-static void car_hurt(Car *c, F d) {
+
+static void car_hurt(Car *c, float d) {
     if (!c->state) return;
     c->hp -= d;
     if (c->hp <= 0) {
-        int wascop = (c->flags & 2) != 0; c->state = 0;
-        explode(c->x, c->y, Q(46));
-        if (wascop) heat += Q(0.5);
+        int wascop = (c->flags & 2) != 0;
+        c->state = 0;
+        explode(c->x, c->y, 46.0f);
+        if (wascop) heat += 0.5f;
+        if (c->flags & 1) { /* player's car died */ }
     }
 }
-static int find_target(F x, F y, F range, F *ox, F *oy, int *kind) {
-    F best = range * range; int hit = 0;
-    for (int i = 0; i < NPED; i++) if (peds[i].alive) {
-        F dx = peds[i].x - x, dy = peds[i].y - y, d2 = dx * dx + dy * dy;
+
+/* find nearest target: peds alive, cops/mech (cars with flags&2), within range */
+static int find_target(float x, float y, float range, float *ox, float *oy, int *kind) {
+    float best = range * range; int hit = 0;
+    for (int i = 0; i < NPED; i++) {
+        if (!peds[i].alive) continue;
+        float dx = peds[i].x - x, dy = peds[i].y - y, d2 = dx * dx + dy * dy;
         if (d2 < best) { best = d2; *ox = peds[i].x; *oy = peds[i].y; *kind = 0; hit = 1; }
     }
     for (int i = 0; i < NCARS; i++) {
-        Car *c = &cars[i]; if (!c->state || (c->flags & 3) != 2) continue;
-        F dx = c->x - x, dy = c->y - y, d2 = dx * dx + dy * dy;
-        if (d2 < best) { best = d2; *ox = c->x; *oy = c->y; *kind = 1; hit = 1; }
+        Car *c = &cars[i];
+        if (!c->state || (c->flags & 3) == 0) continue;
+        if (c->flags & 1) continue;
+        float dx = c->x - x, dy = c->y - y, d2 = dx * dx + dy * dy;
+        if (d2 < best) { best = d2; *ox = c->x; *oy = c->y; *kind = 1; hit = 2; }
     }
-    if (mech_state) {
-        F dx = mech_x - x, dy = mech_y - y, d2 = dx * dx + dy * dy;
-        if (d2 < best) { best = d2; *ox = mech_x; *oy = mech_y; *kind = 1; hit = 1; }
+    {
+        extern float mech_x, mech_y; extern int mech_state;
+        if (mech_state) {
+            float dx = mech_x - x, dy = mech_y - y, d2 = dx * dx + dy * dy;
+            if (d2 < best) { best = d2; *ox = mech_x; *oy = mech_y; *kind = 2; hit = 3; }
+        }
     }
     return hit;
 }
-static void hurt_at(F tx, F ty, F dmg, int isped) {
+
+static void hurt_at(float tx, float ty, float dmg, int isped) {
     if (isped) {
-        for (int i = 0; i < NPED; i++) if (peds[i].alive && near(peds[i].x, peds[i].y, tx, ty, Q(20))) {
-            ped_ragdoll(&peds[i], (peds[i].x - tx) * 6, (peds[i].y - ty) * 6); heat += Q(0.25); return;
+        for (int i = 0; i < NPED; i++) {
+            if (!peds[i].alive) continue;
+            float dx = peds[i].x - tx, dy = peds[i].y - ty;
+            if (dx * dx + dy * dy < 20 * 20) { ped_ragdoll(&peds[i], dx * 6.0f, dy * 6.0f); heat += 0.25f; return; }
         }
     } else {
         for (int i = 0; i < NCARS; i++) {
-            Car *c = &cars[i]; if (!c->state || (c->flags & 1)) continue;
-            if (near(c->x, c->y, tx, ty, Q(26))) { car_hurt(c, dmg); if (c->flags & 2) heat += Q(0.15); return; }
+            Car *c = &cars[i];
+            if (!c->state || (c->flags & 1)) continue;
+            float dx = c->x - tx, dy = c->y - ty;
+            if (dx * dx + dy * dy < 26 * 26) { car_hurt(c, dmg); if (c->flags & 2) heat += 0.15f; return; }
         }
-        if (mech_state && near(mech_x, mech_y, tx, ty, Q(34))) mech_hp -= (int)(dmg >> 16);
+        extern float mech_x, mech_y; extern int mech_state, mech_hp;
+        float dx = mech_x - tx, dy = mech_y - ty;
+        if (mech_state && dx * dx + dy * dy < 34 * 34) { mech_hp -= (int)dmg; return; }
     }
 }
+
 static void fire_weapon(void) {
-    F sx = plx(), sy = ply();
+    float sx, sy;
+    if (onfoot) { sx = ppx; sy = ppy; }
+    else { Car *c = &cars[player_ci]; sx = c->x; sy = c->y; }
     if (weapon == 0) {
+        /* fists: nearest ped within 22 */
         for (int i = 0; i < NPED; i++) if (peds[i].alive) {
-            F dx = peds[i].x - sx, dy = peds[i].y - sy;
-            if (dx * dx + dy * dy < SQ(22)) { ped_ragdoll(&peds[i], dx * 8, dy * 8); heat += Q(0.3); return; }
+            float dx = peds[i].x - sx, dy = peds[i].y - sy;
+            if (dx * dx + dy * dy < 22 * 22) { ped_ragdoll(&peds[i], dx * 8.0f, dy * 8.0f); heat += 0.3f; return; }
         }
         return;
     }
-    F tx = sx, ty = sy; int kind = 0;
-    int hit = find_target(sx, sy, weapon == 3 ? Q(520) : Q(300), &tx, &ty, &kind);
-    F dx = tx - sx, dy = ty - sy, d = isqrt(dx * dx + dy * dy);
-    if (!hit) {
-        F a = onfoot ? pang : (player_ci >= 0 ? cars[player_ci].ang : 0);
-        dx = MUL(CF(a), Q(200)); dy = MUL(SF(a), Q(200)); d = Q(200); tx = sx + dx; ty = sy + dy;
-    }
-    if (weapon == 1 || weapon == 2) {
-        if (hit) hurt_at(tx, ty, weapon == 1 ? Q(3) : Q(10), kind == 0);
-    } else if (weapon == 3) {
+    float tx = sx, ty = sy; int kind = 0;
+    int hit = find_target(sx, sy, weapon == 3 ? 520.0f : 300.0f, &tx, &ty, &kind);
+    float dx = tx - sx, dy = ty - sy, d = SQRTF(dx * dx + dy * dy);
+    if (!hit) { dx = COSF(onfoot ? pang : cars[player_ci].ang) * 200.0f; dy = SINF(onfoot ? pang : cars[player_ci].ang) * 200.0f; d = 200.0f; tx = sx + dx; ty = sy + dy; }
+    if (weapon == 1) {           /* pistol */
+        tracer_add(sx, sy - camy, tx - camx, ty - camy);
+        if (hit) hurt_at(tx, ty, 3.0f, kind == 0);
+    } else if (weapon == 2) {    /* shotgun: 4 pellets in a cone */
+        for (int k = 0; k < 4; k++) {
+            float a = (k - 1.5f) * 0.09f;
+            float ex = sx + (dx * COSF(a) - dy * SINF(a)), ey = sy + (dx * SINF(a) + dy * COSF(a));
+            tracer_add(sx, sy - camy, ex, ey - camy);
+            if (hit) hurt_at(tx, ty, 2.5f, kind == 0);
+        }
+    } else if (weapon == 3) {    /* rpg */
         for (int i = 0; i < 8; i++) if (rockets[i].life <= 0) {
             rockets[i].x = sx; rockets[i].y = sy;
-            rockets[i].vx = rat(dx, d ? d : 1) * 420; rockets[i].vy = rat(dy, d ? d : 1) * 420;
-            rockets[i].life = Q(2); break;
+            rockets[i].vx = dx / d * 420.0f; rockets[i].vy = dy / d * 420.0f;
+            rockets[i].life = 2.0f; rockets[i].own = 0;
+            break;
         }
     }
 }
-static int los(F x0, F y0, F x1, F y1) {
-    F dx = x1 - x0, dy = y1 - y0; F d = dist(x0, y0, x1, y1);
-    int n = (int)(d >> 16) / 9;
+
+/* ------------------------------------------------------------
+ *  special units: helicopter, jet, mech, gun ship
+ * ------------------------------------------------------------ */
+static float heli_x[2], heli_y[2], heli_ang[2], heli_rot;
+static int heli_lit;
+static float jetx, jety, jetvx, jetvy; static int jetstate;
+float mech_x, mech_y; int mech_state, mech_hp; static float mech_fire;
+static float ship_x, ship_y, ship_fire;
+static int ship_ok;
+
+static int los(float x0, float y0, float x1, float y1) {
+    float dx = x1 - x0, dy = y1 - y0;
+    float d = SQRTF(dx * dx + dy * dy);
+    int n = (int)(d / 9.0f);
     for (int i = 1; i < n; i++) {
-        F t = rat((F)i, (F)n);
-        if (tile_solid(txy(x0 + MUL(dx, t)), txy(y0 + MUL(dy, t)))) return 0;
+        int gx = (int)((x0 + dx * (float)i / (float)n) / TS);
+        int gy = (int)((y0 + dy * (float)i / (float)n) / TS);
+        if (tile_solid(gx, gy)) return 0;
     }
     return 1;
 }
+
 static void reset_game(void) {
-    memset(cars, 0, sizeof cars); memset(peds, 0, sizeof peds); memset(&fx, 0, sizeof fx);
-    heli_x[0] = heli_y[0] = 0;
+    for (int i = 0; i < NCARS; i++) cars[i].state = 0;
+    for (int i = 0; i < NPED; i++) peds[i].alive = 0;
+    for (int i = 0; i < 96; i++) parts[i].life = 0;
+    for (int i = 0; i < 12; i++) trs[i].life = 0;
+    for (int i = 0; i < 8; i++) { rockets[i].life = 0; booms[i].t = 0; strikes[i].t = 0; }
+    heli_x[0] = heli_x[1] = 0; heli_y[0] = heli_y[1] = 0;
     jetstate = 0; mech_state = 0; mech_hp = 40; mech_fire = 0;
+    ship_fire = 0;
     onfoot = 0; weapon = 1; ammo2 = 10; ammo3 = 2;
-    php = Q(100); heat = 0; cool = 0; spawn_t = 0; jet_t = Q(3);
+    php = 100; parmor = 0; heat = 0; cool = 0; spawn_t = 0; jet_t = 3;
     fire_cd = 0; shake = 0; radio_msg = 0; radio_t = 0;
-    state = 0; state_t = 0; mission = 0; mphase = 0;
+    state = 0; state_t = 0; mission = 0; mphase = 0; mtimer = 0;
 }
+
 static void start_mission(int m) {
-    mission = m; mphase = 1;
-    if (m == 1) { m1x = Q(168 * TS + 12); m1y = HC; msg("GET PACKAGE."); }
+    mission = m; mphase = 1; mtimer = 0;
+    if (m == 1) { m1x = 168 * TS + 12; m1y = 128 * TS + 12; msg("PICK UP THE PACKAGE AT THE DOCKS."); }
     if (m == 2) {
-        m1x = Q(98 * TS + 12); m1y = HC; msg("STEAL CAR.");
-        for (int i = 1; i < NCARS; i++) if (!cars[i].state) { car_spawn(i, 1, m1x, m1y, 29 * ONE, 0x10); break; }
+        m1x = 98 * TS + 12; m1y = 128 * TS + 12;
+        msg("STEAL THE BLUE SEDAN. IT HAS AN ALARM.");
+        for (int i = 1; i < NCARS; i++) if (!cars[i].state) { car_spawn(i, 1, m1x, m1y, 0.7f, 0x10); break; }
     }
-    if (m == 3) { heat = Q(4); msg("LOSE THEM."); }
-    if (m == 4) { heat = Q(6); m1x = Q(168 * TS + 12); m1y = HC; msg("TO DOCKS!"); }
+    if (m == 3) { heat = 4; msg("THEY KNOW YOUR FACE. SHAKE THE COPS."); }
+    if (m == 4) { heat = 6; m1x = 168 * TS + 12; m1y = 128 * TS + 12; msg("THEY WANT THE MONEY. SO DO I. DRIVE!"); }
 }
+
+/* does any cop / the heli see the player right now */
+static float plx(void) { return onfoot ? ppx : (player_ci >= 0 ? cars[player_ci].x : 0); }
+static float ply(void) { return onfoot ? ppy : (player_ci >= 0 ? cars[player_ci].y : 0); }
+
 static int seen_by_cops(void) {
-    F x = plx(), y = ply();
+    float x = plx(), y = ply();
     for (int i = 0; i < NCARS; i++) {
         Car *c = &cars[i];
-        if (c->state && (c->flags & 2) && near(c->x, c->y, x, y, Q(520)) && los(c->x, c->y, x, y)) return 1;
+        if (!c->state || !(c->flags & 2)) continue;
+        float dx = c->x - x, dy = c->y - y;
+        if (dx * dx + dy * dy < 520 * 520 && los(c->x, c->y, x, y)) return 1;
     }
     return heli_lit;
 }
-static F sp_x, sp_y, sp_a; static u32 sp_h;
-static int spot(F range, int road, int n, int s1, int s2) {
-    F x = plx(), y = ply();
-    for (int k = 0; k < n; k++) {
-        u32 h = hash2(T_MS + k * s1, (int)(x >> 16) + k * s2);
-        F a = angh(h);
-        F ex = x + MUL(CF(a), range), ey = y + MUL(SF(a), range);
-        int gx = txy(ex), gy = txy(ey);
-        if (gx < 1 || gy < 1 || gx >= WS - 1 || gy >= WS - 1 || tile_solid(gx, gy)) continue;
-        if (road && tile_at(gx, gy) != T_ROAD) continue;
-        sp_x = ex; sp_y = ey; sp_a = a; sp_h = h; return k;
-    }
-    return -1;
-}
+
 static void spawn_cop(void) {
-    int k = spot(Q(460), 1, 6, 37, 11); if (k < 0) return;
-    for (int i = 1; i < NCARS; i++) {
-        if (cars[i].state) continue;
-        int kind = (heat >= Q(4) && k == 0 && (hash2(T_MS, 7) & 1)) ? 4 : 3;
-        car_spawn(i, (u8)kind, sp_x, sp_y, sp_a + Q(3.14), 2);
-        cars[i].hp = Q(kind == 4 ? 18 : 10);
+    float x = plx(), y = ply();
+    for (int k = 0; k < 6; k++) {
+        u32 h = hash2(T_MS + k * 37, (int)x + k * 11);
+        float a = (float)(h & 255) * 0.02454f;
+        float ex = x + COSF(a) * 460.0f, ey = y + SINF(a) * 460.0f;
+        int gx = (int)(ex / TS), gy = (int)(ey / TS);
+        if (gx < 1 || gy < 1 || gx >= WS - 1 || gy >= WS - 1) continue;
+        if (tile_solid(gx, gy) || tile_at(gx, gy) != T_ROAD) continue;
+        for (int i = 1; i < NCARS; i++) {
+            if (cars[i].state) continue;
+            int kind = (heat >= 4.0f && k == 0 && (hash2(T_MS, 7) & 1)) ? 4 : 3;
+            car_spawn(i, kind, ex, ey, a + 3.14f, 2);
+            cars[i].hp = kind == 4 ? 18.0f : 10.0f;
+            return;
+        }
         return;
     }
 }
+
 static void spawn_ped(void) {
-    if (spot(Q(240), 0, 8, 53, 29) < 0) return;
-    for (int i = 0; i < NPED; i++) if (!peds[i].alive) { ped_spawn(&peds[i], sp_x, sp_y); return; }
+    float x = plx(), y = ply();
+    for (int k = 0; k < 8; k++) {
+        u32 h = hash2(T_MS + k * 53, (int)x + k * 29);
+        float a = (float)(h & 255) * 0.02454f;
+        float ex = x + COSF(a) * 240.0f, ey = y + SINF(a) * 240.0f;
+        int gx = (int)(ex / TS), gy = (int)(ey / TS);
+        if (gx < 1 || gy < 1 || gx >= WS - 1 || gy >= WS - 1) continue;
+        if (tile_solid(gx, gy)) continue;
+        for (int i = 0; i < NPED; i++) if (!peds[i].alive) { ped_spawn(&peds[i], ex, ey); return; }
+        return;
+    }
 }
+
+/* pickups: 0 shotgun ammo 1 rpg 2 health 3 armour 4 cash */
+typedef struct { float x, y; u8 type, on; } Pick;
+static Pick picks[16];
+static int cash;
+static float pick_t;
+
 static void spawn_pick(void) {
-    if (spot(Q(260), 0, 8, 71, 17) < 0) return;
-    for (int i = 0; i < 16; i++) if (!picks[i].on) {
-        picks[i].x = sp_x; picks[i].y = sp_y; picks[i].type = (u8)(sp_h % 3); picks[i].on = 1; return;
+    float x = plx(), y = ply();
+    for (int k = 0; k < 8; k++) {
+        u32 h = hash2(T_MS + k * 71, (int)x + k * 17);
+        float a = (float)(h & 255) * 0.02454f;
+        float ex = x + COSF(a) * 260.0f, ey = y + SINF(a) * 260.0f;
+        int gx = (int)(ex / TS), gy = (int)(ey / TS);
+        if (gx < 1 || gy < 1 || gx >= WS - 1 || gy >= WS - 1) continue;
+        if (tile_solid(gx, gy)) continue;
+        for (int i = 0; i < 16; i++) if (!picks[i].on) {
+            picks[i].x = ex; picks[i].y = ey; picks[i].type = (u8)(h % 5); picks[i].on = 1; return;
+        }
+        return;
     }
 }
-static void ambient(void) { for (int i = 0; i < 8; i++) { spawn_ped(); spawn_pick(); } }
-static void player_damage(F d) {
+
+/* ------------------------------------------------------------
+ *  player + entity updates
+ * ------------------------------------------------------------ */
+static void player_damage(float d) {
     if (onfoot) {
-        php -= d; if (php <= 0 && state == 1) { state = 2; state_t = 0; }
+        if (parmor > 0) { float a = d * 0.7f; if (a > parmor) a = parmor; parmor -= a; d -= a; }
+        php -= d;
+        if (php <= 0 && state == 1) { state = 2; state_t = 0; }
     } else if (player_ci >= 0) {
-        Car *c = &cars[player_ci]; c->hp -= d * 6 / 10;
-        if (c->hp <= 0 && state == 1) { c->state = 0; explode(c->x, c->y, Q(40)); state = 2; state_t = 0; onfoot = 0; player_ci = -1; }
+        Car *c = &cars[player_ci];
+        c->hp -= d * 0.6f;
+        if (c->hp <= 0 && state == 1) {
+            c->state = 0; explode(c->x, c->y, 40.0f);
+            state = 2; state_t = 0; onfoot = 0; player_ci = -1;
+        }
     }
 }
-static void player_update(F dt) {
-    int fwd = key_down[17] || key_down[103], back = key_down[31] || key_down[108];
-    int left = key_down[30] || key_down[105], right = key_down[32] || key_down[106];
-    int use = key_hit[18] || key_hit[33];
+
+static void player_update(float dt) {
+    float thr = 0, st = 0, hand = 0;
+    if (key_down[17] || key_down[103]) thr = 1;
+    if (key_down[31] || key_down[108]) thr = -1;
+    if (key_down[30] || key_down[105]) st = 1;
+    if (key_down[32] || key_down[106]) st = -1;
+    if (key_down[57]) hand = 1;
     if (onfoot) {
-        F mx = (right ? ONE : 0) - (left ? ONE : 0);
-        F my = (back ? ONE : 0) - (fwd ? ONE : 0);
-        F nx = ppx + MUL(mx * 118, dt), ny = ppy + MUL(my * 118, dt);
-        if (!tile_solid(txy(nx), txy(ppy))) ppx = nx;
-        if (!tile_solid(txy(ppx), txy(ny))) ppy = ny;
-        if (use) for (int i = 0; i < NCARS; i++) {
-            Car *c = &cars[i];
-            if (c->state && near(c->x, c->y, ppx, ppy, Q(34))) {
-                player_ci = i; onfoot = 0;
-                if (c->flags & 0x10) { c->flags &= (u8)~0x10; heat = Q(2); msg("ALARM!"); }
-                break;
+        float mx = (key_down[32] || key_down[106]) ? 1.0f : 0.0f;
+        mx -= (key_down[30] || key_down[105]) ? 1.0f : 0.0f;
+        float my = (key_down[31] || key_down[108]) ? 1.0f : 0.0f;
+        my -= (key_down[17] || key_down[103]) ? 1.0f : 0.0f;
+        float sp = 118.0f;
+        float nx = ppx + mx * sp * dt, ny = ppy + my * sp * dt;
+        if (!tile_solid((int)(nx / TS), (int)(ppy / TS))) ppx = nx;
+        if (!tile_solid((int)(ppx / TS), (int)(ny / TS))) ppy = ny;
+        if (mx != 0 || my != 0) { pang = 0; pvx = mx; pvy = my; }
+        /* enter a car */
+        if (key_hit[18] || key_hit[33]) {
+            for (int i = 0; i < NCARS; i++) {
+                Car *c = &cars[i];
+                if (!c->state) continue;
+                float dx = c->x - ppx, dy = c->y - ppy;
+                if (dx * dx + dy * dy < 34 * 34) {
+                    player_ci = i; onfoot = 0;
+                    if (c->flags & 0x10) { c->flags &= (u8)~0x10; heat = 2.0f; msg("ALARM! LOSE THEM."); }
+                    break;
+                }
             }
         }
     } else if (player_ci >= 0) {
         Car *p = &cars[player_ci];
-        car_update(p, dt, fwd ? ONE : back ? -ONE : 0, right ? ONE : left ? -ONE : 0, key_down[57] != 0);
-        car_collide_tiles(p); car_soft_step(p, 90);
-        if (use && p->vx * p->vx + p->vy * p->vy < SQ(120)) {
-            onfoot = 1;
-            ppx = p->x - MUL(SF(p->ang), Q(22)); ppy = p->y + MUL(CF(p->ang), Q(22));
-            if (tile_solid(txy(ppx), txy(ppy))) { ppx = p->x; ppy = p->y; }
-            player_ci = -1;
+        car_update(p, dt, thr, st, hand);
+        car_collide_tiles(p);
+        car_soft_step(p, 0.35f);
+        if (key_hit[18] || key_hit[33]) {
+            float sp2 = p->vx * p->vx + p->vy * p->vy;
+            if (sp2 < 120 * 120) {
+                onfoot = 1; ppx = p->x - SINF(p->ang) * 22.0f; ppy = p->y + COSF(p->ang) * 22.0f;
+                if (tile_solid((int)(ppx / TS), (int)(ppy / TS))) { ppx = p->x; ppy = p->y; }
+                pvx = pvy = 0; player_ci = -1;
+            }
         }
     }
-    fire_cd -= dt;
-    if (key_hit[15]) weapon = (weapon + 1) & 3;
-    if (key_hit[36] && fire_cd <= 0 && state == 1) {
-        int w = weapon;
-        if (w < 2 || (w == 2 ? ammo2 : ammo3) > 0) {
-            fire_weapon();
-            if (w == 2) ammo2--; else if (w == 3) ammo3--;
-            fire_cd = w == 1 ? Q(0.18) : w == 2 ? Q(0.5) : w == 3 ? Q(0.6) : 0;
-        }
+    /* firing */
+    if (fire_cd > 0) fire_cd -= dt;
+    if (key_down[57] && onfoot && 0) fire_cd -= dt;
+    if (key_hit[57] && !onfoot) { /* space is handbrake in a car: no fire */ }
+    /* weapon switch */
+    if (key_hit[15]) {
+        weapon = (weapon + 1) % 4;
+        if (weapon == 1) msg("PISTOL");
+        else if (weapon == 2) msg(ammo2 > 0 ? "SHOTGUN" : "NO SHELLS");
+        else if (weapon == 3) msg(ammo3 > 0 ? "RPG" : "NO ROCKETS");
+        else msg("FISTS");
+    }
+    /* fire: left mouse button or J (36) */
+    if ((key_hit[36] || (mouse_btn & 1)) && fire_cd <= 0 && state == 1) {
+        if (weapon == 0) fire_weapon();
+        else if (weapon == 1) { fire_weapon(); fire_cd = 0.18f; }
+        else if (weapon == 2 && ammo2 > 0) { fire_weapon(); ammo2--; fire_cd = 0.5f; }
+        else if (weapon == 3 && ammo3 > 0) { fire_weapon(); ammo3--; fire_cd = 0.6f; }
     }
 }
-static void cop_ai(Car *c, F dt) {
-    F tx = plx(), ty = ply();
-    F dx = tx - c->x, dy = ty - c->y, d2 = dx * dx + dy * dy;
-    F ca = CF(c->ang), sa = SF(c->ang);
-    F fwd = MUL(dx, ca) + MUL(dy, sa), side = -MUL(dx, sa) + MUL(dy, ca);
-    F st = side > 0 ? ONE : -ONE;
+
+static void cop_ai(Car *c, float dt) {
+    float tx = plx(), ty = ply();
+    float dx = tx - c->x, dy = ty - c->y;
+    float d2 = dx * dx + dy * dy;
+    float ca = COSF(c->ang), sa = SINF(c->ang);
+    float fwd = dx * ca + dy * sa, side = -dx * sa + dy * ca;
+    float st = side > 0 ? 1.0f : -1.0f;
     if (fwd < 0) st = -st;
-    if (d2 < SQ(60)) st = st * 4 / 10;
-    car_update(c, dt, ONE, st, 0);
-    car_collide_tiles(c); car_soft_step(c, 90);
+    if (d2 < 60 * 60) st *= 0.4f;
+    car_update(c, dt, 1.0f, st, 0);
+    car_collide_tiles(c);
+    car_soft_step(c, 0.35f);
+    /* shoot at the player */
     c->t1 -= dt;
-    if (d2 < SQ(230) && c->t1 <= 0 && los(c->x, c->y, tx, ty)) {
-        c->t1 = Q(0.9);
-        player_damage(Q(4));
+    float d = SQRTF(d2);
+    if (d < 230 && c->t1 <= 0 && los(c->x, c->y, tx, ty)) {
+        c->t1 = 0.9f;
+        tracer_add(c->x - camx, c->y - camy, tx - camx, ty - camy);
+        player_damage(4.0f);
     }
 }
-static void units_update(F dt) {
-    F x = plx(), y = ply(); int st = stars(); heli_lit = 0;
-    if (st >= 5) {
-        if (heli_x[0] == 0 && heli_y[0] == 0) { heli_x[0] = x + Q(260); heli_y[0] = y - Q(200); }
-        heli_x[0] += MUL(x + Q(260) - heli_x[0], dt);
-        heli_y[0] += MUL(y - Q(200) - heli_y[0], dt);
-        if (los(heli_x[0], heli_y[0], x, y)) heli_lit = 1;
+
+static void units_update(float dt) {
+    float x = plx(), y = ply();
+    int stars = (int)heat; if (stars > 6) stars = 6; if (stars < 0) stars = 0;
+    heli_lit = 0;
+    /* helicopter */
+    if (stars >= 5) {
+        for (int h = 0; h < (stars >= 6 ? 2 : 1); h++) {
+            if (heli_x[h] == 0 && heli_y[h] == 0) { heli_x[h] = x + 260; heli_y[h] = y - 200; heli_ang[h] = 0; }
+            float dx = x - heli_x[h], dy = y - heli_y[h];
+            float d = SQRTF(dx * dx + dy * dy);
+            float tx = x - dx / (d + 1) * 120.0f + COSF((float)(T_MS >> 9) + h * 2.0f) * 40.0f;
+            float ty = y - dy / (d + 1) * 120.0f + SINF((float)(T_MS >> 9) + h * 2.0f) * 40.0f;
+            heli_x[h] += (tx - heli_x[h]) * dt * 0.9f;
+            heli_y[h] += (ty - heli_y[h]) * dt * 0.9f;
+            heli_rot += dt * 24.0f;
+            if (los(heli_x[h], heli_y[h], x, y)) {
+                heli_lit = 1; heli_ang[h] = 0;
+                /* store lit dir as angle index using atan-free interpolation */
+                heli_ang[h] = (float)((int)((dx == 0 && dy == 0) ? 0 : 0));
+            }
+        }
     }
+    /* jet */
     jet_t -= dt;
-    if (st >= 6 && jet_t <= 0 && !jetstate) {
-        jet_t = Q(8);
-        F a = angh(hash2(T_MS, 3));
-        jetx = x + MUL(CF(a), Q(900)); jety = y + MUL(SF(a), Q(900));
-        jetvx = -MUL(CF(a), Q(560)); jetvy = -MUL(SF(a), Q(560));
-        jetstate = 1;
+    if (stars >= 6 && jet_t <= 0 && !jetstate) {
+        jet_t = 8.0f;
+        float a = (float)(hash2(T_MS, 3) & 255) * 0.02454f;
+        float ox = x + COSF(a) * 900.0f, oy = y + SINF(a) * 900.0f;
+        float dx = x - ox, dy = y - oy, d = SQRTF(dx * dx + dy * dy);
+        jetx = ox; jety = oy; jetvx = dx / d * 560.0f; jetvy = dy / d * 560.0f;
+        jetstate = 1; msg("JET INBOUND.");
     }
     if (jetstate) {
-        jetx += MUL(jetvx, dt); jety += MUL(jetvy, dt);
-        if (dist(jetx, jety, x, y) > Q(1300)) jetstate = 0;
+        jetx += jetvx * dt; jety += jetvy * dt;
+        static float drop = 0; drop += dt;
+        if (drop > 0.35f) {
+            drop = 0; part_add(jetx, jety, 0, 0, 0.1f, 0xFF000000);
+        }
+        for (int i = 0; i < 8; i++) if (strikes[i].t <= 0 && (hash2((int)jetx, (int)jety) % 90) == 0) {
+            strikes[i].x = jetx; strikes[i].y = jety; strikes[i].t = 1.1f; break;
+        }
+        float dx = jetx - x, dy = jety - y;
+        if (dx * dx + dy * dy > 1300 * 1300) jetstate = 0;
     }
-    if (st >= 6 && !mech_state && heat >= Q(5.9)) {
+    /* mech at 6 stars */
+    if (stars >= 6 && !mech_state && heat >= 5.9f) {
         mech_state = 1; mech_hp = 40;
-        F a = angh(hash2(T_MS, 5));
-        mech_x = x + MUL(CF(a), Q(420)); mech_y = y + MUL(SF(a), Q(420));
-       
+        float a = (float)(hash2(T_MS, 5) & 255) * 0.02454f;
+        mech_x = x + COSF(a) * 420.0f; mech_y = y + SINF(a) * 420.0f;
+        msg("MECH DEPLOYED.");
     }
     if (mech_state) {
-        F dx = x - mech_x, dy = y - mech_y, d = isqrt(dx * dx + dy * dy);
-        if (d > Q(50)) { mech_x += MUL(rat(dx, d) * 46, dt); mech_y += MUL(rat(dy, d) * 46, dt); }
+        float dx = x - mech_x, dy = y - mech_y;
+        float d = SQRTF(dx * dx + dy * dy);
+        if (d > 50) { mech_x += dx / d * 46.0f * dt; mech_y += dy / d * 46.0f * dt; }
         mech_fire -= dt;
-        if (mech_fire <= 0 && d < Q(520) && los(mech_x, mech_y, x, y)) {
-            mech_fire = Q(2.4);
-            for (int i = 0; i < 8; i++) if (strikes[i].t <= 0) {
-                strikes[i].x = x; strikes[i].y = y; strikes[i].t = Q(1.0); break;
+        if (mech_fire <= 0 && d < 520 && los(mech_x, mech_y, x, y)) {
+            mech_fire = 2.4f;
+            for (int i = 0; i < 8; i++) if (rockets[i].life <= 0) {
+                rockets[i].x = mech_x; rockets[i].y = mech_y;
+                rockets[i].vx = dx / d * 210.0f; rockets[i].vy = dy / d * 210.0f;
+                rockets[i].life = 3.0f; rockets[i].own = 2; break;
             }
         }
-        if (mech_hp <= 0) { mech_state = 0; explode(mech_x, mech_y, Q(70)); msg("MECH DOWN."); }
+        if (mech_hp <= 0) { mech_state = 0; explode(mech_x, mech_y, 70.0f); msg("MECH DOWN."); }
+    }
+    /* gun ship at 6 stars (fires from the water) */
+    if (ship_ok && stars >= 6) {
+        ship_fire -= dt;
+        if (ship_fire <= 0) {
+            ship_fire = 2.2f;
+            for (int i = 0; i < 8; i++) if (strikes[i].t <= 0) { strikes[i].x = x; strikes[i].y = y; strikes[i].t = 1.2f; break; }
+        }
     }
 }
-static void entities_update(F dt) {
-    F x = plx(), y = ply(); int st = stars();
-    static const u8 WANT[7] = { 0, 1, 3, 4, 4, 5, 5 };
-    int cops = 0; for (int i = 0; i < NCARS; i++) if (cars[i].state && (cars[i].flags & 2)) cops++;
+
+static void entities_update(float dt) {
+    float x = plx(), y = ply();
+    /* cops count vs wanted */
+    int stars = (int)heat; if (stars > 6) stars = 6; if (stars < 0) stars = 0;
+    int cops = 0;
+    for (int i = 0; i < NCARS; i++) if (cars[i].state && (cars[i].flags & 2)) cops++;
+    int want = stars == 1 ? 1 : stars == 2 ? 3 : stars == 3 ? 4 : stars == 4 ? 4 : stars >= 5 ? 5 : 0;
     spawn_t -= dt;
-    if (st >= 1 && cops < WANT[st] && spawn_t <= 0) { spawn_t = Q(1.4); spawn_cop(); }
-    if (st >= 1) {
+    if (stars >= 1 && cops < want && spawn_t <= 0) { spawn_t = 1.4f; spawn_cop(); }
+    /* seen / cooldown */
+    if (stars >= 1) {
         if (seen_by_cops()) cool = 0;
-        else { cool += dt; if (cool > Q(1.4)) heat -= dt * 55 / 100; }
-        if (heat < Q(0.1)) heat = 0;
+        else { cool += dt; if (cool > 1.4f) heat -= dt * 0.55f; }
+        if (heat < 0.1f) heat = 0;
     }
+    /* peds + pickups spawn */
+    static float ped_t, pk_t;
+    ped_t -= dt; pk_t -= dt;
+    if (ped_t <= 0) { ped_t = 0.4f; int n = 0; for (int i = 0; i < NPED; i++) if (peds[i].alive) n++; if (n < NPED) spawn_ped(); }
+    if (pk_t <= 0) { pk_t = 2.0f; spawn_pick(); }
+    /* peds */
     for (int i = 0; i < NPED; i++) {
         Ped *p = &peds[i];
-        if (!p->alive && p->px[0] == 0 && p->py[0] == 0) continue;
+        if (!p->alive && (p->px[0] == 0 && p->py[0] == 0)) continue;
         ped_step(p, dt);
-        if (p->alive && !near(p->x, p->y, x, y, Q(620))) { p->alive = 0; p->px[0] = p->py[0] = 0; }
+        if (p->alive) {
+            float dx = p->x - x, dy = p->y - y;
+            if (dx * dx + dy * dy > 620 * 620) { p->alive = 0; p->px[0] = p->py[0] = 0; }
+        }
     }
+    /* ped vs player car */
     if (!onfoot && player_ci >= 0) {
-        Car *p = &cars[player_ci]; F sp2 = p->vx * p->vx + p->vy * p->vy;
+        Car *p = &cars[player_ci];
+        float sp2 = p->vx * p->vx + p->vy * p->vy;
         for (int i = 0; i < NPED; i++) if (peds[i].alive) {
-            F dx = peds[i].x - p->x, dy = peds[i].y - p->y;
-            if (dx * dx + dy * dy < SQ(18)) {
-                if (sp2 > SQ(40)) {
-                    ped_ragdoll(&peds[i], p->vx * 8 / 10, p->vy * 8 / 10);
-                    heat += Q(0.4); p->vx = p->vx * 96 / 100; p->vy = p->vy * 96 / 100;
-                }
+            float dx = peds[i].x - p->x, dy = peds[i].y - p->y;
+            if (dx * dx + dy * dy < 18 * 18) {
+                if (sp2 > 40 * 40) { ped_ragdoll(&peds[i], p->vx * 0.8f, p->vy * 0.8f); heat += 0.4f; p->vx *= 0.96f; p->vy *= 0.96f; }
+                else { peds[i].x -= dx * 0.1f; peds[i].y -= dy * 0.1f; }
             }
         }
     }
+    /* pickups */
     for (int i = 0; i < 16; i++) {
-        if (!picks[i].on || !near(picks[i].x, picks[i].y, x, y, Q(20))) continue;
-        picks[i].on = 0; int t = picks[i].type;
-        if (t == 0) { ammo2 += 6; ammo3 += 1; }
-        else if (t == 1) php = Q(100);
-        else cash += 100;
+        if (!picks[i].on) continue;
+        float dx = picks[i].x - x, dy = picks[i].y - y;
+        if (dx * dx + dy * dy < 20 * 20) {
+            picks[i].on = 0;
+            switch (picks[i].type) {
+            case 0: ammo2 += 6; msg("SHOTGUN SHELLS +6"); if (weapon == 0) weapon = 2; break;
+            case 1: ammo3 += 2; msg("RPG ROCKETS +2"); break;
+            case 2: php = 100; msg("HEALTH"); break;
+            case 3: parmor = 60; msg("ARMOUR"); break;
+            case 4: cash += 100; msg("$100"); break;
+            }
+        }
     }
+    /* rockets */
     for (int i = 0; i < 8; i++) if (rockets[i].life > 0) {
         rockets[i].life -= dt;
-        rockets[i].x += MUL(rockets[i].vx, dt); rockets[i].y += MUL(rockets[i].vy, dt);
-        F rx = rockets[i].x, ry = rockets[i].y;
-        int hit = tile_solid(txy(rx), txy(ry));
-        if (!hit) for (int k = 0; k < NCARS; k++)
-            if (cars[k].state && !(cars[k].flags & 1) && near(cars[k].x, cars[k].y, rx, ry, Q(22))) { hit = 1; break; }
-        if (hit || rockets[i].life <= 0) { if (rockets[i].life > 0) explode(rx, ry, Q(50)); rockets[i].life = 0; }
+        rockets[i].x += rockets[i].vx * dt; rockets[i].y += rockets[i].vy * dt;
+        part_add(rockets[i].x, rockets[i].y, 0, 0, 0.15f, 0xFF909090);
+        int solid_hit = tile_solid((int)(rockets[i].x / TS), (int)(rockets[i].y / TS));
+        int hit = solid_hit;
+        if (!hit) {
+            for (int k = 0; k < NCARS; k++) if (cars[k].state && !(cars[k].flags & 1)) {
+                float dx = cars[k].x - rockets[i].x, dy = cars[k].y - rockets[i].y;
+                if (dx * dx + dy * dy < 22 * 22) { hit = 1; break; }
+            }
+        }
+        if (!hit && onfoot) { float dx = ppx - rockets[i].x, dy = ppy - rockets[i].y; if (dx * dx + dy * dy < 16 * 16) hit = 1; }
+        if (!hit && mech_state) { float dx = mech_x - rockets[i].x, dy = mech_y - rockets[i].y; if (dx * dx + dy * dy < 28 * 28) hit = 1; }
+        if (hit || rockets[i].life <= 0) {
+            if (rockets[i].life > 0) explode(rockets[i].x, rockets[i].y, 50.0f);
+            rockets[i].life = 0;
+        }
     }
+    /* strikes (jet bombs / ship shells): marker then boom */
     for (int i = 0; i < 8; i++) if (strikes[i].t > 0) {
         strikes[i].t -= dt;
-        if (strikes[i].t <= 0) explode(strikes[i].x, strikes[i].y, Q(56));
+        if (strikes[i].t <= 0) explode(strikes[i].x, strikes[i].y, 56.0f);
     }
+    /* car vs car collisions */
     for (int i = 0; i < NCARS; i++) if (cars[i].state)
         for (int j = i + 1; j < NCARS; j++) if (cars[j].state) {
-            F dx = cars[j].x - cars[i].x, dy = cars[j].y - cars[i].y, d2 = dx * dx + dy * dy;
-            if (d2 < SQ(30) && (dx || dy)) {
-                F d = isqrt(d2), nx = rat(dx, d), ny = rat(dy, d), push = (Q(30) - d) / 2;
-                cars[i].x -= MUL(nx, push); cars[i].y -= MUL(ny, push);
-                cars[j].x += MUL(nx, push); cars[j].y += MUL(ny, push);
-                F vn = MUL(cars[j].vx - cars[i].vx, nx) + MUL(cars[j].vy - cars[i].vy, ny);
+            float dx = cars[j].x - cars[i].x, dy = cars[j].y - cars[i].y;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < 30 * 30 && d2 > 0.01f) {
+                float d = SQRTF(d2), nx = dx / d, ny = dy / d;
+                float push = (30 - d) * 0.5f;
+                cars[i].x -= nx * push; cars[i].y -= ny * push;
+                cars[j].x += nx * push; cars[j].y += ny * push;
+                float rvx = cars[j].vx - cars[i].vx, rvy = cars[j].vy - cars[i].vy;
+                float vn = rvx * nx + rvy * ny;
                 if (vn < 0) {
-                    F imp = -vn * 7 / 10;
-                    cars[i].vx -= MUL(nx, imp); cars[i].vy -= MUL(ny, imp);
-                    cars[j].vx += MUL(nx, imp); cars[j].vy += MUL(ny, imp);
+                    float imp = -vn * 0.7f;
+                    cars[i].vx -= nx * imp; cars[i].vy -= ny * imp;
+                    cars[j].vx += nx * imp; cars[j].vy += ny * imp;
+                    if (-vn > 60) {
+                        if ((cars[i].flags & 1) || (cars[j].flags & 1)) {
+                            car_hurt(&cars[i], -vn * 0.02f); car_hurt(&cars[j], -vn * 0.02f);
+                            if ((cars[i].flags & 2) || (cars[j].flags & 2)) heat += 0.25f;
+                        }
+                    }
                 }
             }
         }
+    /* cops AI + hurt */
     for (int i = 0; i < NCARS; i++) if (cars[i].state && (cars[i].flags & 2)) cop_ai(&cars[i], dt);
+    /* player health via car hit by cops: handled in collision */
+    /* wanted / busted */
     if (state == 1 && !onfoot && player_ci >= 0) {
-        Car *p = &cars[player_ci]; F sp2 = p->vx * p->vx + p->vy * p->vy;
-        if (sp2 < SQ(30)) for (int i = 0; i < NCARS; i++)
-            if (cars[i].state && (cars[i].flags & 2) && near(cars[i].x, cars[i].y, p->x, p->y, Q(34))) { state = 3; state_t = 0; break; }
+        Car *p = &cars[player_ci];
+        float sp2 = p->vx * p->vx + p->vy * p->vy;
+        for (int i = 0; i < NCARS; i++) if (cars[i].state && (cars[i].flags & 2)) {
+            float dx = cars[i].x - p->x, dy = cars[i].y - p->y;
+            if (dx * dx + dy * dy < 34 * 34 && sp2 < 30 * 30) { state = 3; state_t = 0; break; }
+        }
     }
-    if (state == 1 && heat > 0 && near(x, y, HC, HC, Q(34))) {
-        heat = 0; cool = 0; msg("CLEAN.");
-        for (int i = 0; i < NCARS; i++) if (cars[i].flags & 2) cars[i].state = 0;
-        if (!onfoot && player_ci >= 0) cars[player_ci].col = (u8)((cars[player_ci].col + 1) & 7);
+    /* hideout: clear heat and respray */
+    if (state == 1 && heat > 0) {
+        float dx = x - (128 * TS + 12.0f), dy = y - (128 * TS + 12.0f);
+        if (dx * dx + dy * dy < 34 * 34) {
+            heat = 0; cool = 0; msg("RESPRAY. CLEAN.");
+            for (int i = 0; i < NCARS; i++) if (cars[i].flags & 2) cars[i].state = 0;
+            if (!onfoot && player_ci >= 0) cars[player_ci].col = (u8)((cars[player_ci].col + 1) & 7);
+        }
     }
-    if (shake > 0) shake -= dt * 30;
+    /* particles */
+    for (int i = 0; i < 96; i++) if (parts[i].life > 0) {
+        parts[i].life -= dt; parts[i].x += parts[i].vx * dt; parts[i].y += parts[i].vy * dt;
+        parts[i].vx *= (1.0f - 1.5f * dt); parts[i].vy *= (1.0f - 1.5f * dt);
+    }
+    for (int i = 0; i < 12; i++) if (trs[i].life > 0) trs[i].life -= dt;
+    for (int i = 0; i < 8; i++) if (booms[i].t > 0) booms[i].t -= dt;
+    if (shake > 0) shake -= dt * 30.0f;
     if (radio_t > 0) radio_t -= dt;
 }
-static void mission_update(F dt) {
+
+static void mission_update(float dt) {
     if (state != 1) return;
-    F x = plx(), y = ply();
+    mtimer += dt;
+    float x = plx(), y = ply();
+    float d1x = m1x - x, d1y = m1y - y, d1 = d1x * d1x + d1y * d1y;
     if (mission == 1) {
-        if (near(m1x, m1y, x, y, Q(30))) {
-            if (mphase == 1) { mphase = 2; m1x = HC; m1y = HC; msg("GO HOME."); }
-            else { cash += 500; start_mission(2); }
-        }
+        if (mphase == 1 && d1 < 30 * 30) { mphase = 2; m1x = 128 * TS + 12; m1y = 128 * TS + 12; msg("PACKAGE SECURED. GET TO THE HIDEOUT."); }
+        else if (mphase == 2 && d1 < 30 * 30) { cash += 500; start_mission(2); }
     } else if (mission == 2) {
-        if (mphase == 1) { if (!onfoot && player_ci > 0) { mphase = 2; heat = Q(2); msg("GO HOME."); } }
-        else if (near(x, y, HC, HC, Q(34))) { cash += 800; start_mission(3); }
+        if (mphase == 1) {
+            for (int i = 0; i < NCARS; i++) if (!onfoot && player_ci == i && i != 0) {
+                mphase = 2; heat = 2.0f; msg("ALARM! LOSE THEM AT THE HIDEOUT.");
+            }
+        } else if (mphase == 2) {
+            float hx = x - (128 * TS + 12.0f), hy = y - (128 * TS + 12.0f);
+            if (hx * hx + hy * hy < 34 * 34) { cash += 800; start_mission(3); }
+        }
     } else if (mission == 3) {
-        if (heat <= 0) { cash += 1000; start_mission(4); }
-    } else if (mission == 4 && near(m1x, m1y, x, y, Q(32))) { state = 4; state_t = 0; }
+        if (heat <= 0 && mphase == 1) { cash += 1000; start_mission(4); }
+    } else if (mission == 4) {
+        if (mphase == 1 && d1 < 32 * 32) { state = 4; state_t = 0; }
+    }
 }
+
+/* ------------------------------------------------------------
+ *  drawing helpers for the new entities
+ * ------------------------------------------------------------ */
 static void draw_ped(Ped *p) {
     if (p->alive) {
-        disc(p->x - camx, p->y - camy, Q(4), p->col);
-        disc(p->x - camx, p->y - camy, Q(2), 0xFFE0B090);
+        disc(p->x - camx, p->y - camy, 4.0f, p->col);
+        disc(p->x - camx, p->y - camy, 2.0f, 0xFFE0B090);
     } else {
+        static const u8 L[4][2] = { {0,1},{0,2},{1,3},{2,3} };
         for (int k = 0; k < 4; k++)
-            line(p->px[LNK[k][0]] - camx, p->py[LNK[k][0]] - camy, p->px[LNK[k][1]] - camx, p->py[LNK[k][1]] - camy, p->col);
-        disc(p->x - camx, p->y - camy, Q(2), 0xFF903030);
+            line(p->px[L[k][0]] - camx, p->py[L[k][0]] - camy,
+                 p->px[L[k][1]] - camx, p->py[L[k][1]] - camy, p->col);
+        disc(p->x - camx, p->y - camy, 2.0f, 0xFF903030);
     }
 }
+
 static void draw_units(void) {
-    int st = stars();
-    if (st >= 5) {
-        F hx = heli_x[0] - camx, hy = heli_y[0] - camy;
-        F tx = plx() - heli_x[0], ty = ply() - heli_y[0], d = isqrt(tx * tx + ty * ty);
-        if (d > ONE && los(heli_x[0], heli_y[0], plx(), ply())) {
-            F ux = rat(tx, d), uy = rat(ty, d), px_ = -uy, py_ = ux;
-            F ex = MUL(ux, Q(300)), ey = MUL(uy, Q(300)), wx = MUL(px_, Q(70)), wy = MUL(py_, Q(70));
-            line(hx, hy, hx + ex - wx, hy + ey - wy, 0xFF5A5A40);
-            line(hx, hy, hx + ex + wx, hy + ey + wy, 0xFF5A5A40);
+    /* helis */
+    int stars = (int)heat; if (stars > 6) stars = 6;
+    if (stars >= 5) for (int h = 0; h < (stars >= 6 ? 2 : 1); h++) {
+        float hx = heli_x[h] - camx, hy = heli_y[h] - camy;
+        if (hx < -100 || hy < -100 || hx > FW + 100 || hy > FH + 100) continue;
+        disc(hx + 26, hy + 30, 24.0f, 0xFF0A0C12);
+        /* light cone */
+        float tx = plx() - heli_x[h], ty = ply() - heli_y[h];
+        float d = SQRTF(tx * tx + ty * ty);
+        if (d > 1 && los(heli_x[h], heli_y[h], plx(), ply())) {
+            float ux = tx / d, uy = ty / d, px_ = -uy, py_ = ux;
+            float xs[3], ys[3];
+            xs[0] = hx; ys[0] = hy;
+            xs[1] = hx + ux * 300 - px_ * 70; ys[1] = hy + uy * 300 - py_ * 70;
+            xs[2] = hx + ux * 300 + px_ * 70; ys[2] = hy + uy * 300 + py_ * 70;
+            poly(xs, ys, 3, 0x001A1A20, 1);
         }
-        disc(hx, hy, Q(11), 0xFF30343E); disc(hx, hy, Q(6), 0xFF6090C0);
+        disc(hx, hy, 11.0f, 0xFF30343E);
+        disc(hx, hy, 6.0f, 0xFF6090C0);
+        line(hx - COSF(heli_rot) * 30, hy - SINF(heli_rot) * 30, hx + COSF(heli_rot) * 30, hy + SINF(heli_rot) * 30, 0xFFB0B8C8);
     }
-    if (jetstate) disc(jetx - camx, jety - camy, Q(6), 0xFFC8CCD4);
+    /* jet */
+    if (jetstate) {
+        float jx = jetx - camx, jy = jety - camy;
+        float ux = jetvx / 560.0f, uy = jetvy / 560.0f;
+        float xs[4], ys[4];
+        xs[0] = jx + ux * 26; ys[0] = jy + uy * 26;
+        xs[1] = jx - ux * 18 - uy * 16; ys[1] = jy - uy * 18 + ux * 16;
+        xs[2] = jx - ux * 8; ys[2] = jy - uy * 8;
+        xs[3] = jx - ux * 18 + uy * 16; ys[3] = jy - uy * 18 - ux * 16;
+        for (int i = 0; i < 4; i++) { xs[i] += 14; ys[i] += 16; }
+        poly(xs, ys, 4, 0xFF0A0C12, 0);
+        for (int i = 0; i < 4; i++) { xs[i] -= 14; ys[i] -= 16; }
+        poly(xs, ys, 4, 0xFFC8CCD4, 0);
+    }
+    /* mech */
     if (mech_state) {
-        F mx = mech_x - camx, my = mech_y - camy;
-        disc(mx, my, Q(14), 0xFF5A5E68); disc(mx, my, Q(8), 0xFF8A5A2A);
+        float mx = mech_x - camx, my = mech_y - camy;
+        disc(mx + 14, my + 18, 20.0f, 0xFF0A0C12);
+        float sw = SINF(T_MS * 0.008f);
+        line(mx, my, mx + sw * 12, my + 18, 0xFF3A3E48);
+        line(mx, my, mx - sw * 12, my + 18, 0xFF3A3E48);
+        disc(mx, my, 14.0f, 0xFF5A5E68);
+        disc(mx, my, 8.0f, 0xFF8A5A2A);
+        float dx = plx() - mech_x, dy = ply() - mech_y;
+        float d = SQRTF(dx * dx + dy * dy) + 1;
+        line(mx, my, mx + dx / d * 26, my + dy / d * 26, 0xFFB0B4BC);
     }
-    for (int i = 0; i < 8; i++) if (strikes[i].t > 0)
-        disc(strikes[i].x - camx, strikes[i].y - camy, Q(10) + (Q(1.2) - strikes[i].t) * 28, 0xFFC02020);
+    /* ship (drawn in the water near the docks) */
+    if (ship_ok) {
+        float sx = ship_x - camx, sy = ship_y - camy;
+        if (sx > -80 && sy > -80 && sx < FW + 80 && sy < FH + 80) {
+            float xs[4] = { sx - 40, sx + 40, sx + 30, sx - 30 };
+            float ys[4] = { sy, sy, sy + 18, sy + 18 };
+            poly(xs, ys, 4, 0xFF3A4A5A, 0);
+            disc(sx, sy + 4, 6.0f, 0xFF8A8E98);
+        }
+    }
+    /* strikes: red marker pulsing */
+    for (int i = 0; i < 8; i++) if (strikes[i].t > 0) {
+        float r = 10.0f + (1.2f - strikes[i].t) * 28.0f;
+        disc(strikes[i].x - camx, strikes[i].y - camy, r, 0xFFC02020);
+        disc(strikes[i].x - camx, strikes[i].y - camy, r - 3, 0xFF18181E);
+    }
 }
+
+/* ------------------------------------------------------------
+ *  HUD
+ * ------------------------------------------------------------ */
+static void ntext_(int x, int y, int v, u32 c, int sc) {
+    char b[12]; int n = 0;
+    if (v < 0) { b[n++] = '-'; v = -v; }
+    char t[12]; int m = 0;
+    if (v == 0) t[m++] = '0';
+    while (v > 0) { t[m++] = (char)('0' + v % 10); v /= 10; }
+    for (int i = 0; i < m; i++) b[n++] = t[m - 1 - i];
+    b[n] = 0;
+    text(x, y, b, c, sc);
+}
+static void star5(float cx, float cy, float r, u32 c) {
+    float xs[10], ys[10];
+    for (int i = 0; i < 10; i++) {
+        float a = (float)i * 0.6283185f - 1.5708f;
+        float rr = (i & 1) ? r * 0.45f : r;
+        xs[i] = cx + COSF(a) * rr; ys[i] = cy + SINF(a) * rr;
+    }
+    poly(xs, ys, 10, c, 0);
+}
+
 static void draw_hud(void) {
-    int st = stars();
-    for (int i = 0; i < 6; i++) disc(Q(FW - 20 - i * 18), Q(20), Q(6), i < st ? 0xFFFFD030 : 0xFF30343E);
-    ntext_(12, 12, cash, 0xFF90E090, 1);
+    int stars = (int)heat; if (stars > 6) stars = 6; if (stars < 0) stars = 0;
+    char line[48];
+    /* wanted stars, top right */
+    for (int i = 0; i < 6; i++) star5((float)(FW - 24 - i * 20), 20.0f, 7.0f, i < stars ? 0xFFFFD030 : 0xFF30343E);
+    /* health + armour bars bottom-left */
+    float hp = onfoot ? php : (player_ci >= 0 ? cars[player_ci].hp * 10.0f : 0);
+    rect(12, FH - 26, 120, 8, 0xFF20222C);
+    rect(12, FH - 26, (int)(hp > 0 ? hp * 1.2f : 0), 8, hp > 40 ? 0xFF40C060 : 0xFFC04040);
+    rect(12, FH - 14, 120, 6, 0xFF20222C);
+    rect(12, FH - 14, (int)(parmor * 1.2f > 120 ? 120 : parmor * 1.2f), 6, 0xFF5080D0);
+    /* cash top-left */
+    text(12, 12, "$", 0xFF90E090, 1);
+    ntext_(22, 12, cash, 0xFF90E090, 1);
+    /* weapon bottom right */
+    static const char *WN[4] = { "FIST", "PISTOL", "SHOTGUN", "RPG" };
+    text(FW - 110, FH - 26, WN[weapon], 0xFFE0E4EC, 1);
+    if (weapon == 2) ntext_(FW - 46, FH - 26, ammo2, 0xFFB8C8E0, 1);
+    if (weapon == 3) ntext_(FW - 46, FH - 26, ammo3, 0xFFB8C8E0, 1);
+    /* radio / mission line */
     if (radio_t > 0 && radio_msg) text(14, FH - 46, radio_msg, 0xFFFFD070, 1);
-    if (state == 1 && (mission == 1 || mission == 4 || (mission == 2 && mphase == 2)))
-        disc(m1x - camx, m1y - camy, Q(8), 0xFFFFD030);
+    if (state == 1 && mission >= 1 && (mission == 1 || (mission == 2 && mphase == 2) || mission == 4)) {
+        /* mission marker arrow: nearest edge */
+        float dx = m1x - plx(), dy = m1y - ply();
+        float mx = m1x - camx, my = m1y - camy;
+        if (mx > 10 && my > 10 && mx < FW - 10 && my < FH - 10) {
+            disc(mx, my, 12.0f, 0xFFFFD030); disc(mx, my, 8.0f, 0xFF18181E);
+        } else {
+            float d = SQRTF(dx * dx + dy * dy) + 1;
+            float ax = FW * 0.5f + dx / d * (FW * 0.45f), ay = FH * 0.5f + dy / d * (FH * 0.42f);
+            if (ax < 8) ax = 8; if (ax > FW - 8) ax = FW - 8;
+            if (ay < 8) ay = 8; if (ay > FH - 8) ay = FH - 8;
+            star5(ax, ay, 8.0f, 0xFFFFD030);
+        }
+    }
+    (void)line;
 }
+
+/* ------------------------------------------------------------
+ *  world rendering (kept from the first pass)
+ * ------------------------------------------------------------ */
 static void draw_world(void) {
-    int cx = (int)(camx >> 16), cy = (int)(camy >> 16);
-    int tx0 = cx / TS - 1, ty0 = cy / TS - 1, tx1 = (cx + FW) / TS + 1, ty1 = (cy + FH) / TS + 1;
-    int ptx = txy(plx()), pty = txy(ply());
-    int pin = tile_at(ptx, pty) == T_FLOOR;
+    int tx0 = (int)(camx / TS) - 1, ty0 = (int)(camy / TS) - 1;
+    int tx1 = (int)((camx + FW) / TS) + 1, ty1 = (int)((camy + FH) / TS) + 1;
+    float plx_ = plx(), ply_ = ply();
+    int ptx = (int)(plx_ / TS), pty = (int)(ply_ / TS);
+    u8 pt = tile_at(ptx, pty);
+    int pin = (pt == T_FLOOR) ? 1 : 0;
     int pblx = (ptx + 2) / 10, pbly = (pty + 2) / 10;
-    for (int gy = ty0; gy <= ty1; gy++) for (int gx = tx0; gx <= tx1; gx++) {
-        u8 t = tile_at(gx, gy);
-        int sx = gx * TS - cx, sy = gy * TS - cy;
-        u32 c = TCOL[t];
-        if (t == T_FLOOR && pin && (gx + 2) / 10 == pblx && (gy + 2) / 10 == pbly) c = 0xFF3A2E28;
-        rect(sx, sy, TS, TS, c);
+    for (int gy = ty0; gy <= ty1; gy++) {
+        for (int gx = tx0; gx <= tx1; gx++) {
+            u8 t = tile_at(gx, gy);
+            int sx = gx * TS - (int)camx, sy = gy * TS - (int)camy;
+            u32 c;
+            switch (t) {
+            case T_ROAD: c = 0xFF191A22; break;
+            case T_WALK: c = 0xFF393A46; break;
+            case T_GRASS: c = 0xFF152E1D; break;
+            case T_FLOOR: {
+                int blx = (gx + 2) / 10, bly = (gy + 2) / 10;
+                c = (pin && blx == pblx && bly == pbly) ? 0xFF3A2E28 : 0xFF20222C;
+                break;
+            }
+            case T_FURN: {
+                int blx = (gx + 2) / 10, bly = (gy + 2) / 10;
+                c = (pin && blx == pblx && bly == pbly) ? 0xFF5A4A38 : 0xFF20222C;
+                break;
+            }
+            case T_WATER: c = 0xFF10283C; break;
+            case T_GLASS: c = 0xFF2E4E66; break;
+            case T_WOOD: c = 0xFF5A3A22; break;
+            case T_BRICK: c = 0xFF6A3030; break;
+            case T_CONC: c = 0xFF4A4A52; break;
+            case T_DOOR: c = 0xFF7A5A2A; break;
+            case T_RUBBLE: c = 0xFF2A2A2E; break;
+            case T_TREE: c = 0xFF152E1D; break;
+            default: c = 0xFF20222C; break;
+            }
+            rect(sx, sy, TS, TS, c);
+            if (t == T_ROAD) {
+                if (((gx + 2) % 10) == 1 && ((gy & 1) == 0)) rect(sx, sy + 7, 2, TS - 14, 0xFF6A6A2A);
+                if (((gy + 2) % 10) == 1 && ((gx & 1) == 0)) rect(sx + 7, sy, TS - 14, 2, 0xFF6A6A2A);
+            } else if (t == T_WATER) {
+                if (((gx + gy + (T_MS >> 4)) % 5) == 0) rect(sx + 4, sy + 12, TS - 8, 1, 0xFF1C3C58);
+            } else if (t == T_TREE) {
+                disc(sx + TS / 2.0f, sy + TS / 2.0f, 9.0f, 0xFF1A4A26);
+            } else if (t == T_DOOR) {
+                rect(sx + TS / 2 - 2, sy + 2, 4, TS - 4, 0xFF4A3A20);
+            }
+        }
     }
 }
+
 static void game_init(void) {
-    trig_init(); memset(gen, 0, sizeof gen); reset_game();
-    car_spawn(0, 0, HC, HC, 0, 1);
-    player_ci = 0; onfoot = 0; ambient();
-    for (int cy = 6; cy < 9; cy++) for (int cx = 6; cx < 9; cx++) gen_chunk(cx, cy);
-    camx = cars[0].x - Q(FW / 2); camy = cars[0].y - Q(FH / 2);
+    trig_init();
+    memset(gen, 0, sizeof gen);
+    reset_game();
+    for (int i = 0; i < 16; i++) picks[i].on = 0;
+    car_spawn(0, 0, 128 * TS + 12.0f, 128 * TS + 12.0f, 0.0f, 1);
+    player_ci = 0; onfoot = 0;
+    ship_x = 185 * TS + 12.0f; ship_y = 128 * TS + 12.0f; ship_ok = 1;
+    for (int gy = 0; gy < 40; gy++) for (int gx = 0; gx < 40; gx++) ensure_tile(100 + gx, 100 + gy);
+    camx = cars[0].x - FW * 0.5f; camy = cars[0].y - FH * 0.5f;
+    state = 0;
 }
+
 static void draw_particles(void) {
-    for (int i = 0; i < 8; i++) if (rockets[i].life > 0)
-        disc(rockets[i].x - camx, rockets[i].y - camy, Q(2.5), 0xFFE0E0E0);
-    static const u32 PC[3] = { 0xFFD0A030, 0xFF50C060, 0xFF90E090 };
+    for (int i = 0; i < 96; i++) if (parts[i].life > 0)
+        disc(parts[i].x - camx, parts[i].y - camy, parts[i].life > 0.3f ? 2.0f : 1.0f, parts[i].col);
+    for (int i = 0; i < 12; i++) if (trs[i].life > 0)
+        line(trs[i].x0, trs[i].y0, trs[i].x1, trs[i].y1, 0xFFFFF0A0);
+    for (int i = 0; i < 8; i++) if (booms[i].t > 0) {
+        float k = booms[i].t / 0.35f;
+        disc(booms[i].x - camx, booms[i].y - camy, booms[i].r * (1.2f - k), 0xFFFFA030);
+        disc(booms[i].x - camx, booms[i].y - camy, booms[i].r * (0.6f - k * 0.5f), 0xFFFFF0C0);
+    }
+    for (int i = 0; i < 8; i++) if (rockets[i].life > 0) {
+        disc(rockets[i].x - camx, rockets[i].y - camy, 2.5f, 0xFFE0E0E0);
+    }
     for (int i = 0; i < 16; i++) if (picks[i].on) {
-        disc(picks[i].x - camx, picks[i].y - camy, Q(5), PC[picks[i].type]);
-        disc(picks[i].x - camx, picks[i].y - camy, Q(2), 0xFF181A20);
+        static const u32 PC[5] = { 0xFFD0A030, 0xFFD05050, 0xFF50C060, 0xFF5080D0, 0xFF90E090 };
+        disc(picks[i].x - camx, picks[i].y - camy, 5.0f, PC[picks[i].type]);
+        disc(picks[i].x - camx, picks[i].y - camy, 2.0f, 0xFF181A20);
     }
 }
+
+static void draw_player_onfoot(void) {
+    if (!onfoot) return;
+    disc(ppx - camx, ppy - camy, 5.0f, 0xFF30C0D0);
+    disc(ppx - camx, ppy - camy, 2.5f, 0xFFE8F0F8);
+}
+
+static void big_center(const char *s, int y, u32 c, int sc) {
+    int len = (int)slen(s);
+    text(FW / 2 - len * 2 * sc, y, s, c, sc);
+}
+
 static void overlay(void) {
     if (state == 0) {
         rect(0, 0, FW, FH, 0xFF080A10);
         big_center("GRAND THEFT SIMPLE 6", 150, 0xFFFFD030, 4);
+        big_center("A NEON CITY. ONE NIGHT.", 230, 0xFFB8C8E0, 1);
+        big_center("WASD DRIVE  E ENTER/EXIT  SPACE FIRE/HANDBRAKE", 280, 0xFF90A0B8, 1);
+        big_center("TAB WEAPON  P PAUSE  J FIRE", 300, 0xFF90A0B8, 1);
         big_center("PRESS ENTER", 360, 0xFFFFFFFF, 2);
-    } else if (state == 2 || state == 3) {
-        rect(0, 0, FW, FH, state == 2 ? 0xFF200808 : 0xFF081020);
-        big_center(state == 2 ? "WASTED" : "BUSTED", 200, state == 2 ? 0xFFFF4040 : 0xFF80A0FF, 6);
+    } else if (state == 2) {
+        rect(0, 0, FW, FH, 0xFF200808);
+        big_center("WASTED", 200, 0xFFFF4040, 6);
+    } else if (state == 3) {
+        rect(0, 0, FW, FH, 0xFF081020);
+        big_center("BUSTED", 200, 0xFF80A0FF, 6);
     } else if (state == 4) {
         rect(0, 0, FW, FH, 0xFF081808);
         big_center("YOU GOT OUT.", 180, 0xFF90E090, 5);
-    } else if (state == 5) big_center("PAUSED", 220, 0xFFFFFFFF, 4);
+        big_center("THE CITY KEEPS HUMMING.", 250, 0xFFB8C8E0, 2);
+        big_center("PRESS ENTER", 340, 0xFFFFFFFF, 2);
+    } else if (state == 5) {
+        big_center("PAUSED", 220, 0xFFFFFFFF, 4);
+    }
 }
+
 static void respawn(void) {
-    heat = 0; cool = 0; php = Q(100);
+    heat = 0; cool = 0; php = 100; parmor = 0;
     for (int i = 0; i < NCARS; i++) if (cars[i].state && (cars[i].flags & 2)) cars[i].state = 0;
-    for (int i = 1; i < NCARS; i++) if (!cars[i].state) { car_spawn(i, 0, HC, HC, 0, 1); player_ci = i; break; }
-    if (player_ci < 0 || !cars[player_ci].state) { car_spawn(0, 0, HC, HC, 0, 1); player_ci = 0; }
-    onfoot = 0; state = 1; state_t = 0;
+    for (int i = 1; i < NCARS; i++) if (!cars[i].state) { car_spawn(i, 0, 128 * TS + 12, 128 * TS + 12, 0, 1); player_ci = i; break; }
+    if (player_ci < 0 || !cars[player_ci].state) { car_spawn(0, 0, 128 * TS + 12, 128 * TS + 12, 0, 1); player_ci = 0; }
+    onfoot = 0;
+    state = 1; state_t = 0;
 }
-static void game_frame(F dt) {
-    T_MS += (int)(dt * 1000 >> 16);
+
+#ifndef LR_HOST
+static void dbg3(int a, int b, int c) {
+    char buf[40]; int n = 0;
+    buf[n++] = 'g'; buf[n++] = 't'; buf[n++] = 's'; buf[n++] = '6'; buf[n++] = ':';
+    int v[3] = {a, b, c};
+    for (int k = 0; k < 3; k++) {
+        buf[n++] = ' ';
+        int x = v[k]; if (x < 0) { buf[n++] = '-'; x = -x; }
+        char t[8]; int m = 0;
+        if (x == 0) t[m++] = '0';
+        while (x) { t[m++] = (char)('0' + x % 10); x /= 10; }
+        while (m) buf[n++] = t[--m];
+    }
+    buf[n++] = 10;
+    swrite(2, buf, n);
+}
+#endif
+static void game_frame(float dt) {
+    T_MS += (int)(dt * 1000.0f);
+#ifndef LR_HOST
+    if (--dbg_t <= 0) { dbg_t = 60; dbg3(state, mission, (int)(heat * 10)); }
+#endif
+
     if (state == 1) {
-        player_update(dt); entities_update(dt); units_update(dt); mission_update(dt);
-        if (key_hit[25]) state = 5; else if (key_hit[19]) state = 0;
-    } else if (state == 5) { if (key_hit[25]) state = 1; }
-    else if (state == 0) {
-        if (key_hit[28]) {
-            reset_game(); car_spawn(0, 0, HC, HC, 0, 1); player_ci = 0; onfoot = 0; ambient();
-            state = 1; start_mission(1); php = Q(100); cash = 0;
-        }
-    } else if (state == 2 || state == 3) { state_t += dt; if (state_t > Q(2.2)) respawn(); }
-    else if (state == 4 && key_hit[28]) state = 0;
-    F x = plx(), y = ply();
-    camx = x - Q(FW / 2); camy = y - Q(FH / 2);
-    if (shake > 0) { camx += MUL(CF(shake * 3), shake); camy += MUL(SF(shake * 4), shake); }
+        player_update(dt);
+        entities_update(dt);
+        units_update(dt);
+        mission_update(dt);
+        if (key_hit[25]) state = 5;
+        if (key_hit[19]) { state = 0; }
+    } else if (state == 5) {
+        if (key_hit[25]) state = 1;
+    } else if (state == 0) {
+        if (key_hit[28]) { reset_game(); state = 1; start_mission(1); php = 100; parmor = 0; cash = 0; }
+    } else if (state == 2 || state == 3) {
+        state_t += dt;
+        if (state_t > 2.2f) respawn();
+    } else if (state == 4) {
+        if (key_hit[28]) state = 0;
+    }
+    /* camera */
+    float x = plx(), y = ply();
+    camx = x - FW * 0.5f; camy = y - FH * 0.5f;
+    if (shake > 0) { camx += COSF(shake * 3.0f) * shake; camy += SINF(shake * 4.0f) * shake; }
     if (camx < 0) camx = 0; if (camy < 0) camy = 0;
-    F mx = Q(WS * TS - FW), my = Q(WS * TS - FH);
-    if (camx > mx) camx = mx; if (camy > my) camy = my;
-    if (state == 0 || state == 4) overlay();
+    if (camx > WS * TS - FW) camx = WS * TS - FW; if (camy > WS * TS - FH) camy = WS * TS - FH;
+    if (state == 0 || state == 4) { rect(0, 0, FW, FH, 0xFF080A10); overlay(); }
     else {
-        draw_world(); draw_particles();
-        for (int i = 0; i < NPED; i++) if (peds[i].alive || peds[i].px[0] != 0 || peds[i].py[0] != 0) draw_ped(&peds[i]);
+        draw_world();
+        draw_particles();
+        for (int i = 0; i < NPED; i++)
+            if (peds[i].alive || (peds[i].px[0] != 0 || peds[i].py[0] != 0)) draw_ped(&peds[i]);
         for (int i = 0; i < NCARS; i++) if (cars[i].state) draw_car(&cars[i]);
         draw_units();
-        if (onfoot) { disc(ppx - camx, ppy - camy, Q(5), 0xFF30C0D0); disc(ppx - camx, ppy - camy, Q(2.5), 0xFFE8F0F8); }
+        draw_player_onfoot();
         draw_hud();
         if (state != 1) overlay();
     }
-    memset(key_hit, 0, sizeof key_hit);
+    for (int i = 0; i < 128; i++) key_hit[i] = 0;
 }
+
+/* ------------------------------------------------------------
+ *  entry
+ * ------------------------------------------------------------ */
 #ifdef LR_HOST
 static void host_dump(const char *prefix, int frame) {
-    char name[256]; snprintf(name, sizeof name, "%s%03d.ppm", prefix, frame);
-    FILE *f = fopen(name, "wb"); if (!f) return;
+    char name[256];
+    snprintf(name, sizeof name, "%s%03d.ppm", prefix, frame);
+    FILE *f = fopen(name, "wb");
+    if (!f) return;
     fprintf(f, "P6\n%d %d\n255\n", FW, FH);
     for (int i = 0; i < FW * FH; i++) {
         u32 c = ((u32 *)FB)[i];
@@ -851,73 +1591,112 @@ int main(int argc, char **argv) {
     FB = (unsigned char *)calloc(1, FW * FH * 4);
     game_init();
     for (int f = 0; f < frames; f++) {
-        if (f == 10) key_hit[28] = 1;
-        if (f == 30) key_down[17] = 1;
-        if (f == 90) key_down[32] = 1;
+        if (f == 10) key_hit[28] = 1;         /* enter: title -> play */
+        if (f == 30) key_down[17] = 1;        /* throttle */
+        if (f == 90) key_down[32] = 1;        /* steer */
         if (f == 150) { key_down[32] = 0; key_down[30] = 1; }
-        if (f == 200) key_hit[15] = 1;
-        if (f == 230) key_hit[36] = 1;
-        game_frame(ONE / 60);
+        if (f == 200) key_hit[15] = 1;        /* tab: weapon */
+        if (f == 230) key_hit[36] = 1;        /* fire */
+        game_frame(1.0f / 60.0f);
         if (f % 30 == 0 || f == frames - 1) host_dump(pre, f);
     }
-    printf("done, state=%d mission=%d heat=%.1f cash=%d\n", state, mission, (double)heat / ONE, cash);
+    printf("done, state=%d mission=%d heat=%.1f cash=%d\n", state, mission, (double)heat, cash);
     return 0;
 }
 #else
-static int wmfd = -1; static char rxbuf[2048]; static int rxlen;
+/* the window-server connection and frame loop (unchanged from the probe) */
+static int wmfd = -1;
+static char rxbuf[2048]; static int rxlen;
 static void setkey(int code, int down) {
     if (code < 0 || code >= 128) return;
     if (down && !key_down[code]) key_hit[code] = 1;
     key_down[code] = (u8)down;
 }
-static int pnum(const char **p) {
-    while (**p == ' ') (*p)++;
-    int v = 0; while (**p >= '0' && **p <= '9') { v = v * 10 + (**p - '0'); (*p)++; }
-    return v;
-}
 static void handle_line(char *l) {
     if (l[0] == 'K' && l[1] == 'E' && l[2] == 'Y') {
-        const char *p = l + 4; int a = pnum(&p); pnum(&p); int c = pnum(&p); setkey(a, c);
-    } else if (l[0] == 'C' && l[1] == 'L') s_exit(0);
+        const char *p = l + 4; int a = 0, c = 0;
+        while (*p == ' ') p++; while (*p >= '0' && *p <= '9') { a = a * 10 + (*p - '0'); p++; }
+        while (*p == ' ') p++; while (*p >= '0' && *p <= '9') { p++; }
+        while (*p == ' ') p++; while (*p >= '0' && *p <= '9') { c = c * 10 + (*p - '0'); p++; }
+        setkey(a, c);
+    } else if (l[0] == 'M' && l[1] == 'O' && l[2] == 'U') {
+        const char *p = l + 6; int v[3] = {0, 0, 0};
+        for (int k = 0; k < 3; k++) { while (*p == ' ') p++; while (*p >= '0' && *p <= '9') { v[k] = v[k] * 10 + (*p - '0'); p++; } }
+        mouse_x = v[0]; mouse_y = v[1]; mouse_btn = v[2];
+    } else if (l[0] == 'C' && l[1] == 'L') {
+        s_exit(0);
+    }
 }
 static void poll_net(void) {
-    for (;;) { long n = sread(wmfd, rxbuf + rxlen, sizeof rxbuf - 1 - rxlen); if (n <= 0) break; rxlen += (int)n; if (rxlen >= (int)sizeof rxbuf - 2) break; }
-    rxbuf[rxlen] = 0; int start = 0;
-    for (int i = 0; i < rxlen; i++) if (rxbuf[i] == '\n') { rxbuf[i] = 0; handle_line(rxbuf + start); start = i + 1; }
+    for (;;) {
+        long n = sread(wmfd, rxbuf + rxlen, sizeof rxbuf - 1 - rxlen);
+        if (n <= 0) break;
+        rxlen += (int)n;
+        if (rxlen >= (int)sizeof rxbuf - 2) break;
+    }
+    rxbuf[rxlen] = 0;
+    int start = 0;
+    for (int i = 0; i < rxlen; i++) {
+        if (rxbuf[i] == '\n') {
+            rxbuf[i] = 0;
+            handle_line(rxbuf + start);
+            start = i + 1;
+        }
+    }
     if (start > 0) { memmove_(rxbuf, rxbuf + start, (unsigned long)(rxlen - start)); rxlen -= start; }
 }
 __attribute__((used)) int gstart(void) {
+    trig_init();
     wmfd = ssocket();
-    struct { u16 fam; char path[108]; } sa = { 1, "/run/mystic/wm.sock" };
+    struct { u16 fam; char path[108]; } sa;
+    memset(&sa, 0, sizeof sa);
+    sa.fam = 1;
+    const char *pth = "/run/mystic/wm.sock";
+    for (int i = 0; pth[i]; i++) sa.path[i] = pth[i];
     if (sconnect(wmfd, &sa, 110) < 0) return 1;
-    const char hello[] = "HELLO gts6 640 480 Grand Theft Simple 6\n";
-    swrite(wmfd, hello, sizeof hello - 1);
-    char line[256], shm[128]; int n = 0;
-    while (n < 250 && sread(wmfd, line + n, 1) == 1) if (line[n++] == '\n') break;
-    line[n < 250 ? n : 250] = 0;
-    const char *q = line; while (*q && *q != ' ') q++; if (*q) q++;
-    const char *e = q; while (*e && *e != ' ') e++;
-    int si = (int)(e - q); if (si > 126) si = 126;
-    memcpy(shm, q, (unsigned long)si); shm[si] = 0; q = e;
-    int stride = pnum(&q); pnum(&q); int maxh = pnum(&q);
+    char msg[64] = "HELLO gts6 640 480 Grand Theft Simple 6\n";
+    swrite(wmfd, msg, slen(msg));
+    char line[256]; int n = 0;
+    while (n < 250) {
+        char ch;
+        if (sread(wmfd, &ch, 1) != 1) break;
+        line[n++] = ch;
+        if (ch == '\n') break;
+    }
+    line[n] = 0;
+    int k = 0; while (line[k] && line[k] != ' ') k++; k++;
+    char shm[128]; int si = 0;
+    while (line[k] && line[k] != ' ' && si < 126) shm[si++] = line[k++];
+    shm[si] = 0;
+    int stride = 0, maxh = 0;
+    while (line[k] == ' ') k++;
+    while (line[k] >= '0' && line[k] <= '9') { stride = stride * 10 + (line[k++] - '0'); }
+    while (line[k] == ' ') k++;
+    while (line[k] >= '0' && line[k] <= '9') { k++; }
+    while (line[k] == ' ') k++;
+    while (line[k] >= '0' && line[k] <= '9') { maxh = maxh * 10 + (line[k++] - '0'); }
     FSTRIDE = stride ? stride : 640;
-    int fdu = sopen(shm, 2); if (fdu < 0) return 2;
-    FB = (unsigned char *)smmap((long)FSTRIDE * (maxh ? maxh : 480) * 4, fdu); sclose(fdu);
+    int fdu = sopen(shm, 2);
+    if (fdu < 0) return 2;
+    FB = (unsigned char *)smmap((long)FSTRIDE * (maxh ? maxh : 480) * 4, fdu);
+    sclose(fdu);
     sfcntl(wmfd, 3, 0); sfcntl(wmfd, 4, 0x800);
-    game_init(); long last = now_ms();
+    game_init();
+    long last = now_ms();
     for (;;) {
-        poll_net(); long t = now_ms();
-        F dt = (F)(t - last) * ONE / 1000;
-        if (dt > Q(0.05)) dt = Q(0.05); if (dt <= 0) dt = 1;
-        last = t; game_frame(dt);
+        poll_net();
+        long t = now_ms();
+        float dt = (float)(t - last) / 1000.0f;
+        if (dt > 0.05f) dt = 0.05f;
+        if (dt <= 0) dt = 0.001f;
+        last = t;
+        game_frame(dt);
         swrite(wmfd, "FRAME\n", 6);
         long spent = now_ms() - t;
-        if (spent < 16) {
-            long sl = 16 - spent;
-            struct { i64 s; long ns; } ts = { sl / 1000, (sl % 1000) * 1000000L };
-            sc(35, (long)&ts, 0, 0, 0, 0, 0);
-        }
+        if (spent < 16) { long sl = 16 - spent; struct { i64 s; long ns; } ts = { sl / 1000, (sl % 1000) * 1000000L }; sc(35, (long)&ts, 0, 0, 0, 0, 0); }
     }
 }
-__attribute__((naked, noreturn)) void _start(void) { __asm__ volatile("xor %rbp, %rbp; and $-16, %rsp; call gstart"); }
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile("xor %rbp, %rbp; and $-16, %rsp; call gstart");
+}
 #endif
