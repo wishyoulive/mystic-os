@@ -3,7 +3,34 @@
 Planned work, in rough order. Nothing here is a promise of size or time —
 each item says what "done" looks like.
 
-## 1. GTS6: saved map + polish  (after the size pass)
+## 0. Title-bar controls work for every app
+
+The three buttons on every window — close, minimise, **fullscreen/windowed
+toggle** — must work properly for every app: in-desktop apps and every client
+bundle (including games). Plus dragging the title bar, resizing from all edges,
+and a correct restore of the previous windowed geometry when leaving fullscreen.
+`fullscreen = yes` in a bundle manifest should open the window at screen size by
+default. Verify per app; a button that does nothing on one app is a bug.
+
+## 1. Full native 3D stack, then GTA redone in 3D
+
+The GTA clone was built top-down 2D (GTA 1/2 style). The intended target is a
+**native 3D** stack in the OS and a 3D GTA-style game on top of it.
+
+- **3D renderer in the OS** (software only — no GPU exists here, framebuffer
+  target): camera with perspective projection, near/far clipping, z-buffer,
+  flat-shaded (and maybe textured) triangles/quads, line drawing, backface
+  culling, a small matrix vector library — as a library any app can link
+  (and the SDK exposes). Must stay fast enough on old CPUs (integer or
+  fixed-point where it matters; no libm: own sin/cos/sqrt).
+- **3D GTA (Grand Theft Simple 6 redo)**: third-person / angled top-down 3D
+  camera, 3D cars (boxy low-poly with wheels), 3D city blocks/buildings with
+  roofs, peds, soft-body dents still visible, 6-star units in 3D (helicopter,
+  mech, jets), same story/missions/wanted system. Everything the 2D build had,
+  in 3D, on the native stack.
+- Decide budget then; it will be larger than the 2D version — that is fine.
+
+## 2. GTS6: saved map + polish  (after the size pass)
 
 Grand Theft Simple 6 is playable; the size pass is working toward the 20 KB
 target (a target, not a ceiling).
@@ -16,7 +43,7 @@ target (a target, not a ceiling).
   reboot.
 - Verify by booting: break a wall, reboot, the hole is still there.
 
-## 2. Black Hole wallpaper — make it a real black hole
+## 3. Black Hole wallpaper — make it a real black hole
 
 **Status: waiting for the GTS6 work to finish. Do not start before that.**
 
@@ -59,7 +86,7 @@ Performance — a wallpaper must be near-free:
   state the per-frame cost; the desktop must still idle when the wallpaper is
   static (the current wp_* idle rules start black hole at index 4).
 
-## 3. Smaller things already noted
+## 4. Smaller things already noted
 
 - **v9 release** after GTS6 + saved map: new ISO with the current tree (TLS 1.3,
   GTS6, etc).
