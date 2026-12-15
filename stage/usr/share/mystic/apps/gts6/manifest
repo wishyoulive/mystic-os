@@ -1,0 +1,3 @@
+name = Grand Theft Simple 6
+desc = Top-down crime game, its own process
+exec = bin
