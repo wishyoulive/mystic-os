@@ -33,6 +33,27 @@ Keep the 2D build as reference: branch gts6-2d (tag gts6-2d-33k).
 Planned work, in rough order. Nothing here is a promise of size or time —
 each item says what "done" looks like.
 
+## Browser: JavaScript + basics so it is usable without Chromium
+
+The OS browser (src/client/apps/web.c) has HTTP/TLS 1.3, CSS layout, images and
+links, but no JavaScript — so page menus, login buttons, search boxes that
+work via script, and almost any modern page's navigation are dead. It has to be
+useful for everyday browsing without installing the Chromium package.
+
+- a small JavaScript engine/interpreter (own code, no libc deps beyond what we
+  have): expressions, statements, functions, objects/arrays, strings, numbers,
+  `document.getElementById`/`querySelector`, `textContent`/`innerHTML` (or a
+  subset), `addEventListener`, `window.location`, `fetch`/XHR basic, timers,
+  forms/validation, `console.log`.
+- DOM events from clicks and typing forwarded into JS handlers.
+- basic form submission and validation without JS too (a form POST should
+  work from plain HTML).
+- cookies/storage and redirects the pages rely on.
+- say in the browser UI when a page needs JS it could not run.
+
+This is a large item: decide scope (a minimal ES5-ish interpreter, no JIT) and
+aim for "basic sites work: search, login, navigation", not "runs every SPA".
+
 ## 0. Title-bar controls work for every app
 
 The three buttons on every window — close, minimise, **fullscreen/windowed
