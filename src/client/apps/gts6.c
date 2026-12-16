@@ -166,18 +166,6 @@ static void poly(const float *xs, const float *ys, int n, u32 c, int add) {
         }
     }
 }
-static void rotrect(float cx, float cy, float w, float h, float ang, u32 c) {
-    float ca = COSF(ang), sa = SINF(ang);
-    float hw = w * 0.5f, hh = h * 0.5f;
-    float xs[4], ys[4];
-    static const float sx[4] = { -1, 1, 1, -1 }, sy[4] = { -1, -1, 1, 1 };
-    for (int i = 0; i < 4; i++) {
-        float lx = sx[i] * hw, ly = sy[i] * hh;
-        xs[i] = cx + lx * ca - ly * sa;
-        ys[i] = cy + lx * sa + ly * ca;
-    }
-    poly(xs, ys, 4, c, 0);
-}
 
 /* 3x5 glyphs (strings in FONTC, 15 bits each in FONTV, top row highest) */
 static const char FONTC[] = " !$%'()+,-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -209,7 +197,6 @@ enum { M_GLASS = 1, M_WOOD = 4, M_BRICK = 9, M_CONC = 16, M_FURN = 3 };
 static u8 tiles[WS * WS];
 static u8 dmg[WS * WS];
 static u8 gen[WB * WB];
-static u8 blk_gone[32 * 32];
 
 static u32 hash2(int a, int b) {
     u32 h = (u32)a * 0x9E3779B1u ^ (u32)b * 0x85EBCA6Bu;
@@ -217,15 +204,13 @@ static u32 hash2(int a, int b) {
     return h;
 }
 
-static int g_tx(int gx) { return gx; }
-
-static u8 tile_raw(int gx, int gy) {
-    if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return T_WATER;
-    return tiles[gy * WS + gx];
-}
 static int solid(int t) {
     return t == T_WATER || t == T_TREE || t == T_FURN ||
            t == T_GLASS || t == T_WOOD || t == T_BRICK || t == T_CONC;
+}
+static u8 tile_raw(int gx, int gy) {
+    if (gx < 0 || gy < 0 || gx >= WS || gy >= WS) return T_WATER;
+    return tiles[gy * WS + gx];
 }
 static int tile_solid(int gx, int gy) { return solid(tile_raw(gx, gy)); }
 
@@ -402,8 +387,40 @@ static void hurt_tile(int gx, int gy, float dmgv) {
     }
 }
 
-static void car_collide_tiles(Car *c) {
+static void car_update(Car *c, float dt, float throttle, float steer_in, float hand) {
     float ca = COSF(c->ang), sa = SINF(c->ang);
+    float vf = c->vx * ca + c->vy * sa;            /* forward speed */
+    float vl = -c->vx * sa + c->vy * ca;           /* lateral speed */
+    float accel = 380.0f, vmax = 520.0f;
+    if (c->kind == 2) { accel = 300; vmax = 430; }
+    if (c->kind == 4) { accel = 260; vmax = 380; }
+    if (throttle > 0) vf += accel * throttle * dt;
+    else if (throttle < 0) {
+        if (vf > 10) vf -= 700 * dt;
+        else vf -= accel * 0.5f * dt;
+        if (vf < -vmax * 0.4f) vf = -vmax * 0.4f;
+    }
+    if (vf > vmax) vf = vmax;
+    /* drag */
+    vf *= (1.0f - 0.6f * dt);
+    /* steering turns the body; turn rate grows with speed but not linearly */
+    float sp = FABS(vf);
+    float turn = steer_in * (sp / (sp + 160.0f)) * 2.4f * dt;
+    if (vf < 0) turn = -turn;
+    c->ang += turn;
+    /* regenerate forward/right axes after turn, re-project velocity */
+    ca = COSF(c->ang); sa = SINF(c->ang);
+    /* lateral friction: grip loses when handbrake; drift keeps vl */
+    float grip = hand ? 0.9f : 5.5f;
+    vl *= (1.0f - grip * dt);
+    c->vx = ca * vf - sa * vl;
+    c->vy = sa * vf + ca * vl;
+    c->x += c->vx * dt;
+    c->y += c->vy * dt;
+    c->steer = steer_in;
+}
+
+static void car_collide_tiles(Car *c) {
     for (int i = 0; i < NP; i++) {
         int gx = (int)(c->px[i] / TS), gy = (int)(c->py[i] / TS);
         u8 t = tile_at(gx, gy);
@@ -441,83 +458,190 @@ static void car_collide_tiles(Car *c) {
 /* ------------------------------------------------------------
  *  car update: drift arcade physics
  * ------------------------------------------------------------ */
-static int car_is_player(const Car *c) { return (c->flags & 1) != 0; }
-
-static void car_update(Car *c, float dt, float throttle, float steer_in, float hand) {
-    float ca = COSF(c->ang), sa = SINF(c->ang);
-    float vf = c->vx * ca + c->vy * sa;            /* forward speed */
-    float vl = -c->vx * sa + c->vy * ca;           /* lateral speed */
-    float accel = 380.0f, vmax = 520.0f;
-    if (c->kind == 2) { accel = 300; vmax = 430; }
-    if (c->kind == 4) { accel = 260; vmax = 380; }
-    if (throttle > 0) vf += accel * throttle * dt;
-    else if (throttle < 0) {
-        if (vf > 10) vf -= 700 * dt;
-        else vf -= accel * 0.5f * dt;
-        if (vf < -vmax * 0.4f) vf = -vmax * 0.4f;
-    }
-    if (vf > vmax) vf = vmax;
-    /* drag */
-    vf *= (1.0f - 0.6f * dt);
-    /* steering turns the body; turn rate grows with speed but not linearly */
-    float sp = FABS(vf);
-    float turn = steer_in * (sp / (sp + 160.0f)) * 2.4f * dt;
-    if (vf < 0) turn = -turn;
-    c->ang += turn;
-    /* regenerate forward/right axes after turn, re-project velocity */
-    ca = COSF(c->ang); sa = SINF(c->ang);
-    /* lateral friction: grip loses when handbrake; drift keeps vl */
-    float grip = hand ? 0.9f : 5.5f;
-    vl *= (1.0f - grip * dt);
-    c->vx = ca * vf - sa * vl;
-    c->vy = sa * vf + ca * vl;
-    c->x += c->vx * dt;
-    c->y += c->vy * dt;
-    c->steer = steer_in;
-}
 
 /* ------------------------------------------------------------
  *  draw
  * ------------------------------------------------------------ */
+/* ============================================================
+ *  3D: camera, perspective projection, near clip, z-buffer,
+ *  flat shading, distance fog.  World is (x, h, y) - h is up.
+ * ============================================================ */
+#define NEARZ 4.0f
+static float zb[640 * 480];
+static float cX, cY, cZ, cYaw, cPitch;
+static float cFx, cFy, cFz, cRx, cRy, cRz, cUx, cUy, cUz;
+static const float cFocal = 380.0f;
+static const u32 FOGC = 0xFF1C1A2E;
+static const float LX = -0.38f, LY = 0.78f, LZ = 0.50f;
+
+static void cam_setup(void) {
+    float cy = COSF(cYaw), sy = SINF(cYaw), cp = COSF(cPitch), sp = SINF(cPitch);
+    cFx = cy * cp; cFy = -sp; cFz = sy * cp;
+    cRx = -sy; cRy = 0; cRz = cy;
+    cUx = cy * sp; cUy = cp; cUz = sy * sp;
+}
+static int to2d(float x, float y, float z, float *sx, float *sy) {
+    float dx = x - cX, dy = y - cY, dz = z - cZ;
+    float zc = dx * cFx + dy * cFy + dz * cFz;
+    if (zc < NEARZ) return 0;
+    float xc = dx * cRx + dz * cRz;
+    float yc = dx * cUx + dy * cUy + dz * cUz;
+    *sx = FW * 0.5f + xc * cFocal / zc;
+    *sy = FH * 0.5f - yc * cFocal / zc;
+    return 1;
+}
+static void tri_fill(float x0, float y0, float w0, float x1, float y1, float w1,
+                     float x2, float y2, float w2, u32 col) {
+    float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (area > -0.001f && area < 0.001f) return;
+    float mnx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    float mxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    float mny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    float mxy = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    int i0 = (int)mnx, i1 = (int)mxx + 1, j0 = (int)mny, j1 = (int)mxy + 1;
+    if (i0 < 0) i0 = 0; if (j0 < 0) j0 = 0;
+    if (i1 > FW) i1 = FW; if (j1 > FH) j1 = FH;
+    float inv = 1.0f / area;
+    for (int y = j0; y < j1; y++) {
+        float py = (float)y + 0.5f;
+        for (int x = i0; x < i1; x++) {
+            float pxx = (float)x + 0.5f;
+            float a0 = (x2 - x1) * (py - y1) - (y2 - y1) * (pxx - x1);
+            float a1 = (x0 - x2) * (py - y2) - (y0 - y2) * (pxx - x2);
+            float a2 = (x1 - x0) * (py - y0) - (y1 - y0) * (pxx - x0);
+            if (area > 0) { if (a0 < 0 || a1 < 0 || a2 < 0) continue; }
+            else { if (a0 > 0 || a1 > 0 || a2 > 0) continue; }
+            float w = (a0 * w0 + a1 * w1 + a2 * w2) * inv;
+            int zi = y * 640 + x;
+            if (w > zb[zi]) { zb[zi] = w; ((u32 *)FB)[y * FSTRIDE + x] = col; }
+        }
+    }
+}
+static void poly3(const float *p, int n, u32 col) {
+    float ax = p[3] - p[0], ay = p[4] - p[1], az = p[5] - p[2];
+    float bx = p[6] - p[0], by = p[7] - p[1], bz = p[8] - p[2];
+    float nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    float nl = SQRTF(nx * nx + ny * ny + nz * nz);
+    if (nl < 1e-6f) return;
+    float d = (nx * LX + ny * LY + nz * LZ) / nl;
+    if (d < 0) d = -d;
+    float sh = 0.40f + 0.60f * d;
+    int r = (int)((float)((col >> 16) & 255) * sh); if (r > 255) r = 255;
+    int g = (int)((float)((col >> 8) & 255) * sh); if (g > 255) g = 255;
+    int b = (int)((float)(col & 255) * sh); if (b > 255) b = 255;
+    float cx[20], cy[20], cz[20];
+    if (n > 16) n = 16;
+    for (int i = 0; i < n; i++) {
+        float dx = p[i * 3] - cX, dy = p[i * 3 + 1] - cY, dz = p[i * 3 + 2] - cZ;
+        cx[i] = dx * cRx + dz * cRz;
+        cy[i] = dx * cUx + dy * cUy + dz * cUz;
+        cz[i] = dx * cFx + dy * cFy + dz * cFz;
+    }
+    float ox[24], oy[24], oz[24]; int m = 0;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        int in1 = cz[i] >= NEARZ, in2 = cz[j] >= NEARZ;
+        if (in1) { ox[m] = cx[i]; oy[m] = cy[i]; oz[m] = cz[i]; m++; }
+        if (in1 != in2) {
+            float t = (NEARZ - cz[i]) / (cz[j] - cz[i]);
+            ox[m] = cx[i] + (cx[j] - cx[i]) * t;
+            oy[m] = cy[i] + (cy[j] - cy[i]) * t;
+            oz[m] = NEARZ; m++;
+        }
+    }
+    if (m < 3) return;
+    float zavg = 0; for (int i = 0; i < m; i++) zavg += oz[i]; zavg /= (float)m;
+    float fg = (zavg - 60.0f) / 320.0f; if (fg < 0) fg = 0; if (fg > 1) fg = 1;
+    r = (int)((float)r + ((float)((FOGC >> 16) & 255) - (float)r) * fg);
+    g = (int)((float)g + ((float)((FOGC >> 8) & 255) - (float)g) * fg);
+    b = (int)((float)b + ((float)(FOGC & 255) - (float)b) * fg);
+    u32 fc = 0xFF000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+    float sx[24], sy[24], w[24];
+    for (int i = 0; i < m; i++) {
+        sx[i] = FW * 0.5f + ox[i] * cFocal / oz[i];
+        sy[i] = FH * 0.5f - oy[i] * cFocal / oz[i];
+        w[i] = 1.0f / oz[i];
+    }
+    for (int i = 1; i + 1 < m; i++)
+        tri_fill(sx[0], sy[0], w[0], sx[i], sy[i], w[i], sx[i + 1], sy[i + 1], w[i + 1], fc);
+}
+/* axis-aligned ground quad */
+static void q3(float x0, float z0, float x1, float z1, float y, u32 col) {
+    float p[12] = { x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1 };
+    poly3(p, 4, col);
+}
+/* axis-aligned box: top + 4 sides */
+static void box3(float x0, float z0, float x1, float z1, float y0, float y1, u32 col, u32 roof) {
+    float p[12];
+    q3(x0, z0, x1, z1, y1, roof);
+    p[0] = x0; p[1] = y0; p[2] = z0; p[3] = x1; p[4] = y0; p[5] = z0;
+    p[6] = x1; p[7] = y1; p[8] = z0; p[9] = x0; p[10] = y1; p[11] = z0; poly3(p, 4, col);
+    p[2] = z1; p[5] = z1; p[8] = z1; p[11] = z1; poly3(p, 4, col);
+    p[0] = x0; p[1] = y0; p[2] = z0; p[3] = x0; p[4] = y0; p[5] = z1;
+    p[6] = x0; p[7] = y1; p[8] = z1; p[9] = x0; p[10] = y1; p[11] = z0; poly3(p, 4, col);
+    p[0] = x1; p[1] = y0; p[2] = z0; p[3] = x1; p[4] = y0; p[5] = z1;
+    p[6] = x1; p[7] = y1; p[8] = z1; p[9] = x1; p[10] = y1; p[11] = z0; poly3(p, 4, col);
+}
+/* rotated box: hl along heading, hw across */
+static void rbox(float cx, float cz, float hl, float hw, float ang, float y0, float y1, u32 col) {
+    float ca = COSF(ang), sa = SINF(ang);
+    float wx[4], wz[4];
+    static const float sx[4] = { -1, 1, 1, -1 }, sz[4] = { -1, -1, 1, 1 };
+    for (int i = 0; i < 4; i++) {
+        float lx = sx[i] * hl, lz = sz[i] * hw;
+        wx[i] = cx + lx * ca - lz * sa;
+        wz[i] = cz + lx * sa + lz * ca;
+    }
+    float p[12];
+    for (int i = 0; i < 4; i++) { p[i * 3] = wx[i]; p[i * 3 + 1] = y1; p[i * 3 + 2] = wz[i]; }
+    poly3(p, 4, col);
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) & 3;
+        p[0] = wx[i]; p[1] = y0; p[2] = wz[i]; p[3] = wx[j]; p[4] = y0; p[5] = wz[j];
+        p[6] = wx[j]; p[7] = y1; p[8] = wz[j]; p[9] = wx[i]; p[10] = y1; p[11] = wz[i];
+        poly3(p, 4, col);
+    }
+}
+static void line3(float x0, float y0, float z0, float x1, float y1, float z1, u32 col) {
+    float ax, ay, bx, by;
+    if (!to2d(x0, y0, z0, &ax, &ay)) return;
+    if (!to2d(x1, y1, z1, &bx, &by)) return;
+    line(ax, ay, bx, by, col);
+}
+static void draw_sky(void) {
+    for (int y = 0; y < FH; y++) {
+        float t = (float)y / (float)FH;
+        int r = (int)(6 + 44 * t), g = (int)(8 + 26 * t), b = (int)(22 + 52 * t);
+        u32 c = 0xFF000000u | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+        u32 *row = (u32 *)FB + y * FSTRIDE;
+        for (int x = 0; x < FW; x++) row[x] = c;
+    }
+    for (int i = 0; i < 640 * 480; i++) zb[i] = 0;
+}
+
 static void draw_car(Car *c) {
-    float xs[NP], ys[NP];
-    for (int i = 0; i < NP; i++) { xs[i] = c->px[i] - camx; ys[i] = c->py[i] - camy; }
-    /* shadow */
-    for (int i = 0; i < NP; i++) { xs[i] += 4; ys[i] += 6; }
-    poly(xs, ys, NP, 0xFF0A0C12, 0);
-    for (int i = 0; i < NP; i++) { xs[i] -= 4; ys[i] -= 6; }
     u32 col = (c->kind == 3) ? POLICE_COL : CARCOL[c->col & 7];
     if (c->hp < 4) col = 0xFF6A6A70;
-    poly(xs, ys, NP, col, 0);
-    /* cabin: points 2,3 (left) and 9,8 (right) pulled toward centre */
-    float cx[4], cy[4];
-    float mx = (xs[0] + xs[6]) * 0.5f, my = (ys[0] + ys[6]) * 0.5f;
-    int idx[4] = { 2, 3, 8, 9 };
-    for (int k = 0; k < 4; k++) {
-        cx[k] = xs[idx[k]] + (mx - xs[idx[k]]) * 0.18f;
-        cy[k] = ys[idx[k]] + (my - ys[idx[k]]) * 0.18f;
+    /* body: prism over the soft-body shell ring (top at h=11, skirt to h=4) */
+    float top[36];
+    for (int i = 0; i < NP; i++) { top[i * 3] = c->px[i]; top[i * 3 + 1] = 11.0f; top[i * 3 + 2] = c->py[i]; }
+    poly3(top, NP, col);
+    for (int i = 0; i < NP; i++) {
+        int j = (i + 1) % NP;
+        float q[12] = { c->px[i], 4.0f, c->py[i], c->px[j], 4.0f, c->py[j],
+                        c->px[j], 11.0f, c->py[j], c->px[i], 11.0f, c->py[i] };
+        poly3(q, 4, col);
     }
-    poly(cx, cy, 4, (c->kind == 3) ? 0xFF203048 : 0xFF1A2633, 0);
-    /* headlights + tail lights */
-    float ca = COSF(c->ang), sa = SINF(c->ang);
-    float fx = c->x + ca * c->l * 0.5f, fy = c->y + sa * c->l * 0.5f;
-    float rx = c->x - ca * c->l * 0.5f, ry = c->y - sa * c->l * 0.5f;
-    float wx = -sa * c->w * 0.28f, wy = ca * c->w * 0.28f;
-    disc(fx - camx + wx, fy - camy + wy, 1.6f, 0xFFFFF2A8);
-    disc(fx - camx - wx, fy - camy - wy, 1.6f, 0xFFFFF2A8);
-    disc(rx - camx + wx, ry - camy + wy, 1.4f, 0xFFFF3A30);
-    disc(rx - camx - wx, ry - camy - wy, 1.4f, 0xFFFF3A30);
+    /* cabin */
+    rbox(c->x, c->y, c->l * 0.22f, c->w * 0.30f, c->ang, 11.0f, 16.5f, 0xFF283A4C);
     /* wheels */
-    float wxx = -sa * c->w * 0.5f, wyy = ca * c->w * 0.5f;
-    rotrect(c->x - camx + ca * c->l * 0.28f + wxx, c->y - camy + sa * c->l * 0.28f + wyy, 6, 3, c->ang + c->steer * 0.5f, 0xFF0A0A0E);
-    rotrect(c->x - camx + ca * c->l * 0.28f - wxx, c->y - camy + sa * c->l * 0.28f - wyy, 6, 3, c->ang + c->steer * 0.5f, 0xFF0A0A0E);
-    rotrect(c->x - camx - ca * c->l * 0.28f + wxx, c->y - camy - sa * c->l * 0.28f + wyy, 6, 3, c->ang, 0xFF0A0A0E);
-    rotrect(c->x - camx - ca * c->l * 0.28f - wxx, c->y - camy - sa * c->l * 0.28f - wyy, 6, 3, c->ang, 0xFF0A0A0E);
-    /* police lightbar */
-    if (c->kind == 3) {
-        float bx = c->x - camx, by = c->y - camy;
-        rotrect(bx, by, 7, 10, c->ang, 0xFF202030);
+    float ca = COSF(c->ang), sa = SINF(c->ang);
+    for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2) {
+        float lx = (float)a * c->l * 0.28f, lz = (float)b * c->w * 0.46f;
+        rbox(c->x + lx * ca - lz * sa, c->y + lx * sa + lz * ca, 4.0f, 2.6f, c->ang,
+             0.0f, 5.0f, 0xFF0A0A0E);
     }
+    if (c->kind == 3) rbox(c->x, c->y, c->l * 0.06f, c->w * 0.30f, c->ang, 16.5f, 18.5f, 0xFF202838);
 }
 
 static int T_MS;    /* game time ms */
@@ -627,7 +751,7 @@ static float state_t;
 static int mission, mphase;
 static float mtimer, radio_t;
 static const char *radio_msg;
-static float m1x, m1y, m2x, m2y;   /* mission markers (world px) */
+static float m1x, m1y;   /* mission markers (world px) */
 
 static int onfoot;                    /* 1 = player on foot */
 static float ppx, ppy, pvx, pvy, pang;
@@ -639,7 +763,7 @@ static float heat;                    /* wanted meter 0..6 */
 static float cool;                    /* seconds unseen */
 static float spawn_t;                 /* cop respawn timer */
 static float jet_t;
-static float php_car;                 /* player car hp tracked separately? */
+                 /* player car hp tracked separately? */
 
 static void msg(const char *m) { radio_msg = m; radio_t = 7.0f; }
 
@@ -870,7 +994,7 @@ static void spawn_ped(void) {
 typedef struct { float x, y; u8 type, on; } Pick;
 static Pick picks[16];
 static int cash;
-static float pick_t;
+
 
 static void spawn_pick(void) {
     float x = plx(), y = ply();
@@ -1237,81 +1361,37 @@ static void mission_update(float dt) {
  * ------------------------------------------------------------ */
 static void draw_ped(Ped *p) {
     if (p->alive) {
-        disc(p->x - camx, p->y - camy, 4.0f, p->col);
-        disc(p->x - camx, p->y - camy, 2.0f, 0xFFE0B090);
+        rbox(p->x, p->y, 3.2f, 2.8f, p->ang, 0.0f, 12.0f, p->col);
+        rbox(p->x, p->y, 2.6f, 2.6f, p->ang, 12.0f, 17.0f, 0xFFE0B090);
     } else {
-        static const u8 L[4][2] = { {0,1},{0,2},{1,3},{2,3} };
-        for (int k = 0; k < 4; k++)
-            line(p->px[L[k][0]] - camx, p->py[L[k][0]] - camy,
-                 p->px[L[k][1]] - camx, p->py[L[k][1]] - camy, p->col);
-        disc(p->x - camx, p->y - camy, 2.0f, 0xFF903030);
+        for (int i = 0; i < 4; i++) rbox(p->px[i], p->py[i], 2.4f, 2.4f, 0, 0.0f, 3.0f, p->col);
     }
 }
 
 static void draw_units(void) {
-    /* helis */
     int stars = (int)heat; if (stars > 6) stars = 6;
     if (stars >= 5) for (int h = 0; h < (stars >= 6 ? 2 : 1); h++) {
-        float hx = heli_x[h] - camx, hy = heli_y[h] - camy;
-        if (hx < -100 || hy < -100 || hx > FW + 100 || hy > FH + 100) continue;
-        disc(hx + 26, hy + 30, 24.0f, 0xFF0A0C12);
-        /* light cone */
-        float tx = plx() - heli_x[h], ty = ply() - heli_y[h];
-        float d = SQRTF(tx * tx + ty * ty);
-        if (d > 1 && los(heli_x[h], heli_y[h], plx(), ply())) {
-            float ux = tx / d, uy = ty / d, px_ = -uy, py_ = ux;
-            float xs[3], ys[3];
-            xs[0] = hx; ys[0] = hy;
-            xs[1] = hx + ux * 300 - px_ * 70; ys[1] = hy + uy * 300 - py_ * 70;
-            xs[2] = hx + ux * 300 + px_ * 70; ys[2] = hy + uy * 300 + py_ * 70;
-            poly(xs, ys, 3, 0x001A1A20, 1);
-        }
-        disc(hx, hy, 11.0f, 0xFF30343E);
-        disc(hx, hy, 6.0f, 0xFF6090C0);
-        line(hx - COSF(heli_rot) * 30, hy - SINF(heli_rot) * 30, hx + COSF(heli_rot) * 30, hy + SINF(heli_rot) * 30, 0xFFB0B8C8);
+        float hx = heli_x[h], hy = heli_y[h];
+        rbox(hx, hy, 10.0f, 4.0f, heli_rot * 0.1f, 30.0f, 38.0f, 0xFF30343E);
+        float rx = COSF(heli_rot) * 22.0f, ry = SINF(heli_rot) * 22.0f;
+        line3(hx - rx, 40.0f, hy - ry, hx + rx, 40.0f, hy + ry, 0xFFB0B8C8);
     }
-    /* jet */
-    if (jetstate) {
-        float jx = jetx - camx, jy = jety - camy;
-        float ux = jetvx / 560.0f, uy = jetvy / 560.0f;
-        float xs[4], ys[4];
-        xs[0] = jx + ux * 26; ys[0] = jy + uy * 26;
-        xs[1] = jx - ux * 18 - uy * 16; ys[1] = jy - uy * 18 + ux * 16;
-        xs[2] = jx - ux * 8; ys[2] = jy - uy * 8;
-        xs[3] = jx - ux * 18 + uy * 16; ys[3] = jy - uy * 18 - ux * 16;
-        for (int i = 0; i < 4; i++) { xs[i] += 14; ys[i] += 16; }
-        poly(xs, ys, 4, 0xFF0A0C12, 0);
-        for (int i = 0; i < 4; i++) { xs[i] -= 14; ys[i] -= 16; }
-        poly(xs, ys, 4, 0xFFC8CCD4, 0);
-    }
-    /* mech */
+    if (jetstate) rbox(jetx, jety, 14.0f, 5.0f, 0, 22.0f, 26.0f, 0xFFC8CCD4);
     if (mech_state) {
-        float mx = mech_x - camx, my = mech_y - camy;
-        disc(mx + 14, my + 18, 20.0f, 0xFF0A0C12);
-        float sw = SINF(T_MS * 0.008f);
-        line(mx, my, mx + sw * 12, my + 18, 0xFF3A3E48);
-        line(mx, my, mx - sw * 12, my + 18, 0xFF3A3E48);
-        disc(mx, my, 14.0f, 0xFF5A5E68);
-        disc(mx, my, 8.0f, 0xFF8A5A2A);
-        float dx = plx() - mech_x, dy = ply() - mech_y;
-        float d = SQRTF(dx * dx + dy * dy) + 1;
-        line(mx, my, mx + dx / d * 26, my + dy / d * 26, 0xFFB0B4BC);
+        rbox(mech_x, mech_y, 7.0f, 8.0f, 0, 16.0f, 34.0f, 0xFF5A5E68);
+        rbox(mech_x, mech_y, 3.0f, 3.0f, 0, 0.0f, 16.0f, 0xFF3A3E48);
+        float dx = plx() - mech_x, dy = ply() - mech_y, d = SQRTF(dx * dx + dy * dy) + 1.0f;
+        line3(mech_x, 30.0f, mech_y, mech_x + dx / d * 18.0f, 30.0f, mech_y + dy / d * 18.0f, 0xFFB0B4BC);
     }
-    /* ship (drawn in the water near the docks) */
     if (ship_ok) {
-        float sx = ship_x - camx, sy = ship_y - camy;
-        if (sx > -80 && sy > -80 && sx < FW + 80 && sy < FH + 80) {
-            float xs[4] = { sx - 40, sx + 40, sx + 30, sx - 30 };
-            float ys[4] = { sy, sy, sy + 18, sy + 18 };
-            poly(xs, ys, 4, 0xFF3A4A5A, 0);
-            disc(sx, sy + 4, 6.0f, 0xFF8A8E98);
-        }
+        rbox(ship_x, ship_y, 34.0f, 12.0f, 0.3f, 0.0f, 14.0f, 0xFF3A4A5A);
+        rbox(ship_x, ship_y, 8.0f, 6.0f, 0.3f, 14.0f, 24.0f, 0xFF8A8E98);
     }
-    /* strikes: red marker pulsing */
     for (int i = 0; i < 8; i++) if (strikes[i].t > 0) {
-        float r = 10.0f + (1.2f - strikes[i].t) * 28.0f;
-        disc(strikes[i].x - camx, strikes[i].y - camy, r, 0xFFC02020);
-        disc(strikes[i].x - camx, strikes[i].y - camy, r - 3, 0xFF18181E);
+        float r = 8.0f + (1.2f - strikes[i].t) * 24.0f;
+        float p[12] = { strikes[i].x - r, 0.3f, strikes[i].y, strikes[i].x, 0.3f, strikes[i].y - r,
+                        strikes[i].x + r, 0.3f, strikes[i].y, strikes[i].x, 0.3f, strikes[i].y + r };
+        poly3(p, 4, 0xFFC02020);
     }
 }
 
@@ -1360,14 +1440,16 @@ static void draw_hud(void) {
     /* radio / mission line */
     if (radio_t > 0 && radio_msg) text(14, FH - 46, radio_msg, 0xFFFFD070, 1);
     if (state == 1 && mission >= 1 && (mission == 1 || (mission == 2 && mphase == 2) || mission == 4)) {
-        /* mission marker arrow: nearest edge */
-        float dx = m1x - plx(), dy = m1y - ply();
-        float mx = m1x - camx, my = m1y - camy;
-        if (mx > 10 && my > 10 && mx < FW - 10 && my < FH - 10) {
+        float mx, my;
+        if (to2d(m1x, 6.0f, m1y, &mx, &my) && mx > 10 && my > 10 && mx < FW - 10 && my < FH - 10) {
             disc(mx, my, 12.0f, 0xFFFFD030); disc(mx, my, 8.0f, 0xFF18181E);
         } else {
-            float d = SQRTF(dx * dx + dy * dy) + 1;
-            float ax = FW * 0.5f + dx / d * (FW * 0.45f), ay = FH * 0.5f + dy / d * (FH * 0.42f);
+            float dx = m1x - plx(), dy = m1y - ply();
+            float side = -dx * SINF(cYaw) + dy * COSF(cYaw);
+            float fwd = dx * COSF(cYaw) + dy * SINF(cYaw);
+            float d = SQRTF(side * side + fwd * fwd) + 1.0f;
+            float ax = FW * 0.5f + side / d * (FW * 0.45f);
+            float ay = FH * 0.5f - fwd / d * (FH * 0.42f);
             if (ax < 8) ax = 8; if (ax > FW - 8) ax = FW - 8;
             if (ay < 8) ay = 8; if (ay > FH - 8) ay = FH - 8;
             star5(ax, ay, 8.0f, 0xFFFFD030);
@@ -1380,55 +1462,54 @@ static void draw_hud(void) {
  *  world rendering (kept from the first pass)
  * ------------------------------------------------------------ */
 static void draw_world(void) {
-    int tx0 = (int)(camx / TS) - 1, ty0 = (int)(camy / TS) - 1;
-    int tx1 = (int)((camx + FW) / TS) + 1, ty1 = (int)((camy + FH) / TS) + 1;
-    float plx_ = plx(), ply_ = ply();
-    int ptx = (int)(plx_ / TS), pty = (int)(ply_ / TS);
-    u8 pt = tile_at(ptx, pty);
-    int pin = (pt == T_FLOOR) ? 1 : 0;
-    int pblx = (ptx + 2) / 10, pbly = (pty + 2) / 10;
-    for (int gy = ty0; gy <= ty1; gy++) {
-        for (int gx = tx0; gx <= tx1; gx++) {
+    draw_sky();
+    float px_ = plx(), py_ = ply();
+    int ptx = (int)(px_ / TS), pty = (int)(py_ / TS);
+    const int R = 12;
+    for (int gy = pty - R; gy <= pty + R; gy++) {
+        for (int gx = ptx - R; gx <= ptx + R; gx++) {
+            int ddx = gx - ptx, ddy = gy - pty;
+            if (ddx * ddx + ddy * ddy > R * R) continue;
             u8 t = tile_at(gx, gy);
-            int sx = gx * TS - (int)camx, sy = gy * TS - (int)camy;
             u32 c;
             switch (t) {
             case T_ROAD: c = 0xFF191A22; break;
-            case T_WALK: c = 0xFF393A46; break;
-            case T_GRASS: c = 0xFF152E1D; break;
-            case T_FLOOR: {
-                int blx = (gx + 2) / 10, bly = (gy + 2) / 10;
-                c = (pin && blx == pblx && bly == pbly) ? 0xFF3A2E28 : 0xFF20222C;
-                break;
-            }
-            case T_FURN: {
-                int blx = (gx + 2) / 10, bly = (gy + 2) / 10;
-                c = (pin && blx == pblx && bly == pbly) ? 0xFF5A4A38 : 0xFF20222C;
-                break;
-            }
+            case T_WALK: c = 0xFF3A3B48; break;
+            case T_GRASS: c = 0xFF16321F; break;
             case T_WATER: c = 0xFF10283C; break;
-            case T_GLASS: c = 0xFF2E4E66; break;
-            case T_WOOD: c = 0xFF5A3A22; break;
-            case T_BRICK: c = 0xFF6A3030; break;
-            case T_CONC: c = 0xFF4A4A52; break;
-            case T_DOOR: c = 0xFF7A5A2A; break;
+            case T_FLOOR: case T_FURN: case T_DOOR: c = 0xFF2A2A32; break;
             case T_RUBBLE: c = 0xFF2A2A2E; break;
-            case T_TREE: c = 0xFF152E1D; break;
-            default: c = 0xFF20222C; break;
+            default: c = 0xFF2E3038; break;
             }
-            rect(sx, sy, TS, TS, c);
+            q3((float)(gx * TS), (float)(gy * TS), (float)((gx + 1) * TS), (float)((gy + 1) * TS), 0.0f, c);
             if (t == T_ROAD) {
-                if (((gx + 2) % 10) == 1 && ((gy & 1) == 0)) rect(sx, sy + 7, 2, TS - 14, 0xFF6A6A2A);
-                if (((gy + 2) % 10) == 1 && ((gx & 1) == 0)) rect(sx + 7, sy, TS - 14, 2, 0xFF6A6A2A);
-            } else if (t == T_WATER) {
-                if (((gx + gy + (T_MS >> 4)) % 5) == 0) rect(sx + 4, sy + 12, TS - 8, 1, 0xFF1C3C58);
+                if (((gx + 2) % 10) == 1 && ((gy & 1) == 0))
+                    q3((float)(gx * TS + 10), (float)(gy * TS + 4), (float)(gx * TS + 14), (float)(gy * TS + 20), 0.2f, 0xFF6A6A2A);
+                if (((gy + 2) % 10) == 1 && ((gx & 1) == 0))
+                    q3((float)(gx * TS + 4), (float)(gy * TS + 10), (float)(gx * TS + 20), (float)(gy * TS + 14), 0.2f, 0xFF6A6A2A);
             } else if (t == T_TREE) {
-                disc(sx + TS / 2.0f, sy + TS / 2.0f, 9.0f, 0xFF1A4A26);
-            } else if (t == T_DOOR) {
-                rect(sx + TS / 2 - 2, sy + 2, 4, TS - 4, 0xFF4A3A20);
+                rbox((float)(gx * TS + 12), (float)(gy * TS + 12), 5.0f, 5.0f, 0, 0.0f, 16.0f, 0xFF1A4A26);
+                rbox((float)(gx * TS + 12), (float)(gy * TS + 12), 2.0f, 2.0f, 0, 0.0f, 5.0f, 0xFF3A2A1A);
             }
         }
     }
+    /* buildings: 6x6 tile footprints on the 10-tile block grid */
+    int pbx = (ptx + 2) / 10, pby = (pty + 2) / 10;
+    for (int by = pby - 1; by <= pby + 1; by++) {
+        for (int bx = pbx - 1; bx <= pbx + 1; bx++) {
+            int g0x = bx * 10 + 1, g0y = by * 10 + 1;
+            u8 tt = tile_at(g0x, g0y);
+            if (tt != T_BRICK && tt != T_CONC && tt != T_GLASS && tt != T_WOOD) continue;
+            u32 bh = hash2(bx * 17 + 3, by * 31 + 7);
+            float h = 26.0f + (float)((bh >> 12) % 5) * 16.0f;
+            u32 wc = tt == T_BRICK ? 0xFF7A3A32 : tt == T_CONC ? 0xFF565A66 : tt == T_GLASS ? 0xFF2E5A7A : 0xFF6A4A2A;
+            u32 rc = 0xFF23252F;
+            box3((float)(g0x * TS), (float)(g0y * TS), (float)((g0x + 6) * TS), (float)((g0y + 6) * TS), 0.0f, h, wc, rc);
+            /* lit roof block */
+            box3((float)(g0x * TS + 20), (float)(g0y * TS + 20), (float)((g0x + 6) * TS - 20), (float)((g0y + 6) * TS - 20), h, h + 6.0f, 0xFF2C2E3A, 0xFF3A3C4A);
+        }
+    }
+    /* interior furniture as low boxes (only if standing inside the building) - skip */
 }
 
 static void game_init(void) {
@@ -1445,29 +1526,38 @@ static void game_init(void) {
 }
 
 static void draw_particles(void) {
-    for (int i = 0; i < 96; i++) if (parts[i].life > 0)
-        disc(parts[i].x - camx, parts[i].y - camy, parts[i].life > 0.3f ? 2.0f : 1.0f, parts[i].col);
-    for (int i = 0; i < 12; i++) if (trs[i].life > 0)
-        line(trs[i].x0, trs[i].y0, trs[i].x1, trs[i].y1, 0xFFFFF0A0);
+    for (int i = 0; i < 96; i++) if (parts[i].life > 0) {
+        float sx, sy;
+        if (to2d(parts[i].x, 4.0f, parts[i].y, &sx, &sy))
+            disc(sx, sy, parts[i].life > 0.3f ? 2.5f : 1.5f, parts[i].col);
+    }
+    for (int i = 0; i < 12; i++) if (trs[i].life > 0) {
+        float ax, ay, bx, by;
+        if (to2d(trs[i].x0, 7.0f, trs[i].y0, &ax, &ay) && to2d(trs[i].x1, 7.0f, trs[i].y1, &bx, &by))
+            line(ax, ay, bx, by, 0xFFFFF0A0);
+    }
     for (int i = 0; i < 8; i++) if (booms[i].t > 0) {
-        float k = booms[i].t / 0.35f;
-        disc(booms[i].x - camx, booms[i].y - camy, booms[i].r * (1.2f - k), 0xFFFFA030);
-        disc(booms[i].x - camx, booms[i].y - camy, booms[i].r * (0.6f - k * 0.5f), 0xFFFFF0C0);
+        float sx, sy;
+        if (to2d(booms[i].x, 4.0f, booms[i].y, &sx, &sy)) {
+            float k = booms[i].t / 0.35f;
+            disc(sx, sy, 18.0f * (1.2f - k), 0xFFFFA030);
+            disc(sx, sy, 9.0f * (0.6f - k * 0.5f), 0xFFFFF0C0);
+        }
     }
     for (int i = 0; i < 8; i++) if (rockets[i].life > 0) {
-        disc(rockets[i].x - camx, rockets[i].y - camy, 2.5f, 0xFFE0E0E0);
+        float sx, sy;
+        if (to2d(rockets[i].x, 6.0f, rockets[i].y, &sx, &sy)) disc(sx, sy, 3.0f, 0xFFE0E0E0);
     }
     for (int i = 0; i < 16; i++) if (picks[i].on) {
         static const u32 PC[5] = { 0xFFD0A030, 0xFFD05050, 0xFF50C060, 0xFF5080D0, 0xFF90E090 };
-        disc(picks[i].x - camx, picks[i].y - camy, 5.0f, PC[picks[i].type]);
-        disc(picks[i].x - camx, picks[i].y - camy, 2.0f, 0xFF181A20);
+        rbox(picks[i].x, picks[i].y, 5.0f, 5.0f, 0, 2.0f, 10.0f, PC[picks[i].type]);
     }
 }
 
 static void draw_player_onfoot(void) {
     if (!onfoot) return;
-    disc(ppx - camx, ppy - camy, 5.0f, 0xFF30C0D0);
-    disc(ppx - camx, ppy - camy, 2.5f, 0xFFE8F0F8);
+    rbox(ppx, ppy, 3.5f, 3.0f, pang, 0.0f, 13.0f, 0xFF30C0D0);
+    rbox(ppx, ppy, 2.8f, 2.8f, pang, 13.0f, 18.0f, 0xFFE8F0F8);
 }
 
 static void big_center(const char *s, int y, u32 c, int sc) {
@@ -1548,12 +1638,26 @@ static void game_frame(float dt) {
     } else if (state == 4) {
         if (key_hit[28]) state = 0;
     }
-    /* camera */
-    float x = plx(), y = ply();
-    camx = x - FW * 0.5f; camy = y - FH * 0.5f;
-    if (shake > 0) { camx += COSF(shake * 3.0f) * shake; camy += SINF(shake * 4.0f) * shake; }
-    if (camx < 0) camx = 0; if (camy < 0) camy = 0;
-    if (camx > WS * TS - FW) camx = WS * TS - FW; if (camy > WS * TS - FH) camy = WS * TS - FH;
+    /* 3D camera: chase view behind the player */
+    {
+        float px = plx(), py = ply();
+        float yaw = onfoot ? 0.0f : (player_ci >= 0 ? cars[player_ci].ang : 0.0f);
+        static float smyaw = 0.0f;
+        if (onfoot) yaw = smyaw;
+        float dy = yaw - smyaw;
+        while (dy > 3.14159f) dy -= 6.28318f;
+        while (dy < -3.14159f) dy += 6.28318f;
+        float k = dt * 4.0f; if (k > 1.0f) k = 1.0f;
+        smyaw += dy * k;
+        cYaw = smyaw;
+        cPitch = 0.46f;
+        cX = px - COSF(cYaw) * 150.0f;
+        cY = 120.0f;
+        cZ = py - SINF(cYaw) * 150.0f;
+        if (shake > 0) { cX += COSF(shake * 3.0f) * shake; cZ += SINF(shake * 4.0f) * shake; }
+        cam_setup();
+        camx = 0; camy = 0;
+    }
     if (state == 0 || state == 4) { rect(0, 0, FW, FH, 0xFF080A10); overlay(); }
     else {
         draw_world();
