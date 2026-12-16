@@ -1,5 +1,35 @@
 # TODO
 
+## URGENT: GTS6 3D build is poor quality — fix on the owner's go
+
+Owner verdict on the first 3D build (a47f2e6, 35,688 B), seen in the VM:
+"this is shit, I need fps not like this, I cant even see the player, guns or
+anything, least quality thing u have shipped so far". **Not to be worked on
+until the owner says so.**
+
+1. **Frame rate is unusable.** The software rasteriser is scalar per-pixel
+   edge-function tri_fill with no culling and the world is drawn as ~500 ground
+   quads + boxes every frame. Needs, in order: backface culling, a tighter
+   view radius / LOD, (optionally) drawing the far ground as a few big quads or
+   one textured plane instead of per-tile polys, an early-z / bounding-box
+   reject, skipping off-screen polys before transform, and probably a quarter of
+   the triangles per frame. Measure fps somewhere (frame time print) so it is a
+   number, not a feeling.
+2. **The player is not visible.** The chase camera is too far / too high and
+   the car is small in the centre-bottom — the player does not read on screen.
+   Needs a much closer camera (or an angled top-down that keeps the car big and
+   clear), a visible arrow/outline, and probably a different default camera.
+3. **No visible weapons / guns.** Weapons exist only in the HUD text; there is
+   no gun model in the player's hand, no muzzle or tracer visibly tied to a
+   gun, nothing that reads as "this is a gun". Add a hand-held gun box / on-foot
+   or car-mounted gun model, muzzle flash, and make the projectile visible.
+4. Overall the least-quality thing shipped so far: the flat colours + fog +
+   crude boxes do not read as a game. Revisit the art direction (palette,
+   contrast between road and ground, building detail), once the three issues
+   above are fixed.
+
+Keep the 2D build as reference: branch gts6-2d (tag gts6-2d-33k).
+
 Planned work, in rough order. Nothing here is a promise of size or time —
 each item says what "done" looks like.
 
