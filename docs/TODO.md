@@ -150,3 +150,108 @@ Performance — a wallpaper must be near-free:
 - Chromium box-glyph bug: Cyrillic/Devanagari render as boxes in Chromium (its
   closure ships its own fontconfig config; image fonts don't reach it).
 - Parked, unverified: the input-layer rewrite on branch `audit-sweep`.
+
+## Major: platform to be a shippable OS (drivers, boot, setup, compat)
+
+Called out by the owner as major parts still missing before this is a
+shippable operating system, not a demo.
+
+### Driver support (basic -> advanced)
+
+The default `--hw` variant already carries more modules, but real machines need
+breadth, firmware and testing on actual hardware:
+
+- **GPU / display**: DRM/KMS drivers (i915/i965, amdgpu/radeon, nouveau, vmwgfx,
+  virtio-gpu, simpledrm) and switching the compositor from `/dev/fb0` to KMS
+  dumb buffers so modesetting and laptops work; multi-monitor + hotplug.
+- **Wi-Fi / Bluetooth**: per-chipset drivers (iwlwifi, ath9k/ath10k, rtw88/89,
+  mt76, brcmfmac) AND the firmware files packaged (2.6.x firmware blobs are not
+  in the image today); a NetworkManager-like connection manager (scan, WPA2/3,
+  saved networks, DHCP).
+- **Ethernet**: e1000e, igb, igc, r8169, Realtek, virtio-net.
+- **Storage**: NVMe, AHCI, USB mass storage, SD card readers, exFAT/NTFS (FUSE)
+  and F2FS support for the data disk.
+- **Input**: touchpads (synaptics/i2c-hid), USB/Bluetooth HID, touchscreens,
+  keyboard layouts/locales (XKB-ish map), hotplug.
+- **Audio**: HDA codecs beyond the QEMU model, USB audio, internal speakers/mic,
+  volume/mute, a sound settings panel.
+- **Power / thermal**: laptop battery + AC reporting, suspend/resume,
+  brightness keys, CPU frequency scaling (cpufreq), thermal throttling.
+- **Cameras / printers / scanners**: UVC webcam path is staged for `--hw`; add
+  a camera app + mic capture; CUPS/IPP printer discovery.
+- A device-manager UI: what is recognised, what is missing firmware, with the
+  firmware name shown.
+
+### Proper bootloader
+
+Today the image boots by handing the kernel + initramfs straight to the
+firmware/bootloader (QEMU `-kernel -initrd`, ISO via syslinux). A proper
+bootloader is needed:
+
+- **BIOS + UEFI** boot for both the live image and an installed system;
+  Secure Boot path if possible.
+- a boot **menu** (live, install, recovery/`safe`, previous version).
+- kernel command line management, boots from a real root filesystem (not only
+  the initramfs), initrd -> root switch (`root=`, `switch_root`).
+- the system installed to disk by an installer, bootable without the USB/ISO.
+- an update mechanism that writes a new kernel/initramfs and adds a boot entry
+  (with rollback to the previous one).
+
+### Setup screen on first boot (out-of-box setup / installer)
+
+A proper setup application that runs the first time the OS is installed:
+
+- language + keyboard layout, time/zone/clock, theme choice,
+- user name + password (replacing the default `mystic`),
+- disk setup: erase/full install, optional encryption (depends on an own kernel
+  with XTS/CBC, see below), data disk format choice,
+- network: Wi-Fi list + password, or wired DHCP,
+- finishing: a short tour, then restart into the normal desktop.
+- an installer from the live image (partition, copy, install bootloader),
+  and a way to re-run setup from Settings.
+- "try without installing" path.
+
+### Notification management
+
+Notifications exist (toast + history in notifications.c) but need to be
+manageable: a notification centre with history, per-app controls, do-not-
+disturb / quiet hours, clear all, actions, priority, a settings page, and a
+key in the panel.
+
+### Linux compatibility layer
+
+Make the OS able to run unmodified Linux binaries (this is what Wine and most
+third-party userland needs):
+
+- dynamic ELF loading (the loader today is for our static musl apps): build a
+  glibc-compatible loader path, `/lib64/ld-linux-x86-64.so.2`, `/lib`, `/usr/lib`
+  layout, `LD_LIBRARY_PATH`, `DT_RUNPATH`, symbol versioning quirks.
+- syscall coverage in the kernel is mostly the Alpine kernel's; what is missing
+  is the userspace contract: `/etc/passwd`/NSS-ish minimal, `/proc`, `/sys`,
+  `/dev` completeness, `binfmt_script`, `binfmt_misc`, locales, timezone data,
+  CA certs, `xdg-*` paths.
+- a proper `/usr` with `/bin`/`sbin` plus 32-bit (IA32) userland, for Wine/WOW64.
+- a chroot/container launcher so an unmodified Linux rootfs can run under the
+  sandbox (used by Wine and by third-party apps).
+- test corpus: run real glibc binaries (busybox-glibc, curl, a game) to prove it.
+
+### Wine
+
+- full Wine + its dependencies (needs the 32-bit compat layer above: Wine's
+  `wine32` uses IA32; kernel has `CONFIG_IA32_EMULATION=y`), packaged as a
+  bundle (2 GB class, installable, never in the image).
+- `winecfg`/prefix setup, a file-association for `.exe`, a launcher tile
+  ("Run a Windows program"), Windows app test corpus (a few simple Win32 apps
+  and maybe an old game).
+- depends on everything above: dynamic loader, /usr layout, 32-bit, userland
+  contract.
+
+### Also needed for "shippable", not yet on the list
+
+- OS self-update (atomic, with rollback), update settings, changelog view.
+- Encryption (blocked on own kernel with XTS/CBC; see ENCRYPTION.md).
+- Power management (suspend/hibernate, shutdown/restart animation), multi-user
+  login.
+- Localization (fonts for more scripts, CJK coverage), accessibility settings.
+- A system-wide file manager path for removable drives, mount/umount UI.
+- Crash reporting / recovery shell.
