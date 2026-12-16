@@ -50,6 +50,11 @@ useful for everyday browsing without installing the Chromium package.
   work from plain HTML).
 - cookies/storage and redirects the pages rely on.
 - say in the browser UI when a page needs JS it could not run.
+- note from a real use: typing a search into Google redirects to "you need
+  JavaScript" because google.com is a JS app. Two answers, do both: the JS
+  item above, and a search-from-the-address-bar that does not need JS at all
+  (not possible with google.com; a plain-HTML search endpoint exists, e.g.
+  DuckDuckGo's html endpoint, which returns a normal GET-able results page).
 
 This is a large item: decide scope (a minimal ES5-ish interpreter, no JIT) and
 aim for "basic sites work: search, login, navigation", not "runs every SPA".
